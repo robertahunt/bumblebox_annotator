@@ -2037,8 +2037,13 @@ class ImageCanvas(QGraphicsView):
 
         neighbor_fill_action = QAction("Fill to Neighboring Masks", self)
         neighbor_fill_action.setEnabled(fill_action.isEnabled())
+        neighbor_scope = (
+            "other brood masks of every stage, including queen brood,"
+            if self.editing_instance_category in BROOD_CATEGORIES
+            else "other masks of the same category"
+        )
         neighbor_fill_action.setToolTip(
-            "Use other masks of the same category as part of the fill boundary. "
+            f"Use {neighbor_scope} as part of the fill boundary. "
             "Their pixels are excluded, even if hidden."
         )
         neighbor_fill_action.triggered.connect(
@@ -2724,7 +2729,9 @@ class ImageCanvas(QGraphicsView):
 
         The current instance's nonzero pixels act as the boundary. Optionally,
         other same-category masks also act as boundaries, regardless of display
-        visibility. Hive editing can explicitly use bee masks as boundaries too.
+        visibility; for brood, every brood stage (queen brood included) counts,
+        since neighbouring cells are often at different stages. Hive editing can
+        explicitly use bee masks as boundaries too.
         Bounding boxes never block filling; existing overlap pixels are kept.
         If the region reaches the image edge, no fill is applied.
         """
@@ -2756,9 +2763,15 @@ class ImageCanvas(QGraphicsView):
 
         boundary_mask = None
         if use_neighbor_masks:
-            neighbors = self._get_mask_array_by_category(self.editing_instance_category)
-            if neighbors is not None:
-                boundary_mask = (neighbors > 0) & (neighbors != self.editing_instance_id)
+            category = self.editing_instance_category
+            for neighbor_category in (BROOD_CATEGORIES if category in BROOD_CATEGORIES
+                                      else (category,)):
+                neighbors = self._get_mask_array_by_category(neighbor_category)
+                if neighbors is None:
+                    continue
+                # Instance IDs are unique across categories, so this only drops the active mask.
+                pixels = (neighbors > 0) & (neighbors != self.editing_instance_id)
+                boundary_mask = pixels if boundary_mask is None else boundary_mask | pixels
         if use_bee_masks:
             bees = self._get_mask_array_by_category('bee')
             if bees is not None:

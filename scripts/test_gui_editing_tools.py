@@ -16,7 +16,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMenu
 
-from core.categories import CATEGORIES
+from core.categories import BROOD_CATEGORIES, CATEGORIES
 from gui.canvas import ImageCanvas
 from gui.toolbar import AnnotationToolbar
 
@@ -284,6 +284,72 @@ class EditingToolTests(unittest.TestCase):
         canvas.editing_mask[20:80, 60] = 255
         self.assertTrue(canvas.fill_enclosed_region_at(QPointF(35, 35), use_neighbor_masks=True))
         self.assertEqual(canvas.editing_mask[45, 55], 255)
+
+    def test_brood_neighbor_fill_uses_every_brood_stage_including_queen_brood(self):
+        for active in BROOD_CATEGORIES:
+            for other in BROOD_CATEGORIES:
+                with self.subTest(active=active, other=other):
+                    canvas = self.make_neighbor_fill_canvas(active)
+                    neighbors = canvas._get_mask_array_by_category(active).copy()
+                    canvas._set_mask_array_by_category(active, np.zeros_like(neighbors))
+                    canvas._set_mask_array_by_category(other, neighbors)
+                    canvas.annotation_metadata[2]['category'] = other
+                    canvas.set_instance_visible(2, other, False)
+                    self.assertTrue(canvas.fill_enclosed_region_at(
+                        QPointF(35, 35), use_neighbor_masks=True))
+                    self.assertEqual(canvas.editing_mask[35, 59], 255)
+                    self.assertEqual(canvas.editing_mask[45, 50], 0)
+                    np.testing.assert_array_equal(
+                        canvas._get_mask_array_by_category(other), neighbors)
+
+    def test_brood_neighbor_fill_combines_stages_but_ignores_other_categories(self):
+        canvas = self.make_neighbor_fill_canvas('brood_early')
+        canvas.brood_early_mask.fill(0)
+        # The right edge is split across two brood stages, with a bee covering a gap.
+        canvas.brood_late_mask = np.zeros((100, 100), dtype=np.int32)
+        canvas.brood_late_mask[20:50, 60:80] = 2
+        canvas.queen_brood_middle_mask = np.zeros((100, 100), dtype=np.int32)
+        canvas.queen_brood_middle_mask[52:80, 60:80] = 3
+        canvas.annotation_metadata[2]['category'] = 'brood_late'
+        canvas.annotation_metadata[3] = {'mask_id': 3, 'category': 'queen_brood_middle'}
+        canvas.bee_mask[50:52, 55:80] = 4
+        canvas.hive_mask = np.zeros((100, 100), dtype=np.int32)
+        canvas.hive_mask[50:52, 55:80] = 5
+        self.assertFalse(canvas.fill_enclosed_region_at(QPointF(35, 35), use_neighbor_masks=True))
+        self.assertFalse(canvas.brush_undo_stack)
+        canvas.queen_brood_late_mask = np.zeros((100, 100), dtype=np.int32)
+        canvas.queen_brood_late_mask[50:52, 60:80] = 6
+        self.assertTrue(canvas.fill_enclosed_region_at(QPointF(35, 35), use_neighbor_masks=True))
+        self.assertEqual(canvas.editing_mask[35, 59], 255)
+        self.assertEqual(canvas.editing_mask[65, 59], 255)
+        self.assertEqual(canvas.editing_mask[50, 59], 255)  # Under the bee, beside brood.
+        self.assertEqual(canvas.editing_mask[50, 60], 0)
+
+    def test_non_brood_neighbor_fill_does_not_use_brood_masks(self):
+        canvas = self.make_neighbor_fill_canvas()
+        canvas.brood_middle_mask = canvas.bee_mask.copy()
+        canvas.bee_mask.fill(0)
+        canvas.annotation_metadata[2]['category'] = 'brood_middle'
+        self.assertFalse(canvas.fill_enclosed_region_at(QPointF(35, 35), use_neighbor_masks=True))
+
+    def test_neighbor_fill_tooltip_names_brood_stages_only_for_brood(self):
+        for category, phrase in (('bee', 'same category'), ('brood_middle', 'every stage')):
+            with self.subTest(category=category):
+                canvas = self.make_neighbor_fill_canvas(category)
+                canvas.current_tool = 'brush'
+
+                class Event:
+                    def pos(self):
+                        return QPoint(35, 35)
+
+                with patch('gui.canvas.QMenu.exec'), \
+                        patch.object(canvas, 'mapToScene', return_value=QPointF(35, 35)), \
+                        patch.object(canvas, '_event_global_pos', return_value=QPoint(35, 35)):
+                    canvas._show_brush_context_menu(Event())
+                menu = [m for m in canvas.findChildren(QMenu)
+                        if any(a.text() == 'Fill to Neighboring Masks' for a in m.actions())][-1]
+                action = next(a for a in menu.actions() if a.text() == 'Fill to Neighboring Masks')
+                self.assertIn(phrase, action.toolTip())
 
     def test_neighbor_fill_rejects_bad_seed_or_gap_without_history_or_signal(self):
         canvas = self.make_neighbor_fill_canvas()
