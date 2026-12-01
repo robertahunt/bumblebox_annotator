@@ -5,12 +5,14 @@ Training progress dialog for YOLO model training
 from pathlib import Path
 
 from core.categories import BROOD_MODEL_LABEL
+from training.epoch_metrics import APP_CONFIDENCE, recall_at_confidence_key
 from training.image_size import FULL_RESOLUTION, FULL_RESOLUTION_LABEL
+from collections import namedtuple
 
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QProgressBar, QTextEdit, QGroupBox,
                              QFormLayout, QSpinBox, QComboBox, QCheckBox, QSlider, QMessageBox,
-                             QFileDialog)
+                             QFileDialog, QSplitter, QTableWidget, QTableWidgetItem, QHeaderView)
 
 STANDARD_WEIGHTS_LABEL = 'Standard pretrained weights (yolov8s-seg)'
 from PyQt6.QtCore import Qt, pyqtSlot
@@ -20,127 +22,198 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
 
+TRAINING, VALIDATION = 'Training', 'Validation'
+AT_APP_CONFIDENCE = f'at conf {APP_CONFIDENCE}'
+# A panel's lines take these colours in order (checked for colour-blind separation on white).
+LINE_COLOURS = ('#2a78d6', '#eb6834', '#1baf7a')
+REFERENCE_INK = '#52514e'
+
+# key: name in the worker's report; legend: in the plot; row: in the numbers table.
+Line = namedtuple('Line', 'key legend row')
+# group: lines of the same group share one line of the training log.
+Panel = namedtuple('Panel', 'title axis lines group')
+
+
+def _loss_panel(title, name):
+    return Panel(title, 'Loss', (Line(f'train/{name}', TRAINING, f'{title}, training'),
+                                 Line(f'val/{name}', VALIDATION, f'{title}, validation')), 'loss')
+
+
+def _score_panels(kind, word):
+    return (
+        Panel(f'{word} mAP (validation)', 'mAP', (
+            Line(f'metrics/mAP50({kind})', 'mAP50', f'{word} mAP50'),
+            Line(f'metrics/mAP50-95({kind})', 'mAP50-95', f'{word} mAP50-95')), word),
+        Panel(f'{word} precision and recall (validation)', 'Share', (
+            Line(f'metrics/precision({kind})', 'Precision', f'{word} precision'),
+            Line(f'metrics/recall({kind})', 'Recall', f'{word} recall'),
+            Line(recall_at_confidence_key(kind), f'Recall {AT_APP_CONFIDENCE}', f'{word} recall {AT_APP_CONFIDENCE}')), word),
+    )
+
+
+PANELS = (
+    # What Ultralytics reports for whole-frame mask and box training (results.csv names)
+    _loss_panel('Box loss', 'box_loss'),
+    _loss_panel('Mask loss', 'seg_loss'),
+    _loss_panel('Class (confidence) loss', 'cls_loss'),
+    _loss_panel('Box edge (DFL) loss', 'dfl_loss'),
+    *_score_panels('B', 'Box'),
+    *_score_panels('M', 'Mask'),
+    # Names the other trainings send
+    Panel('Loss', 'Loss', (Line('train_loss', TRAINING, 'Loss, training'),
+                           Line('val_loss', VALIDATION, 'Loss, validation')), None),
+    Panel('Validation mAP', 'mAP', (Line('mAP50', 'mAP50', 'mAP50'), Line('mAP50-95', 'mAP50-95', 'mAP50-95'),
+                                    Line('mAP75', 'mAP75', 'mAP75')), None),
+    Panel('Validation mask IoU', 'IoU', (Line('Mask_IoU@0.5', 'Mask IoU@0.5', 'Mask IoU@0.5'),
+                                         Line('Mask_IoU@0.5:0.95', 'Mask IoU@0.5:0.95', 'Mask IoU@0.5:0.95')), None),
+    Panel('Validation box IoU', 'IoU', (Line('Box_IoU@0.5', 'Box IoU@0.5', 'Box IoU@0.5'),
+                                        Line('Box_IoU@0.5:0.95', 'Box IoU@0.5:0.95', 'Box IoU@0.5:0.95')), None),
+)
+LOSS_WORDS = {'train/box_loss': 'box', 'train/seg_loss': 'mask', 'train/cls_loss': 'class', 'train/dfl_loss': 'DFL'}
+FITNESS_ROW = 'Fitness (picks the saved model)'
+# Reported but not for the table: the saved-model bookkeeping, learning rates, and a loss these runs do not use
+NOT_LISTED = ('best_fitness', 'patience', 'train/sem_loss', 'val/sem_loss')
+ROW_TIPS = {
+    'loss': 'Lower is better. Validation loss rising while training loss falls means the model is fitting the '
+            'training frames at the expense of new ones. A validation class loss far above the training one means '
+            'the model is less confident on new frames than on the frames it trained on.',
+    'mAP': "Ultralytics' average precision. It gives some credit beyond the most objects the model ever finds, so "
+           'read it together with recall at conf 0.5.',
+    'recall_app': f'Share of the annotated objects found by detections at confidence {APP_CONFIDENCE} or higher, '
+                  'the cut-off Run on Current Frame uses. Measured the validation way, so it can differ by a few '
+                  'percent from what the app finds on the same frames.',
+    'fitness': 'Ultralytics ranks epochs by this: box mAP50-95, plus mask mAP50-95 for mask models. The epoch with '
+               'the highest value is saved as best.pt.',
+}
+
+
+def _lower_is_better(key):
+    return 'loss' in key
+
+
+def _settling_epochs(count):
+    """How many first epochs a chart's scale leaves out: none for short runs, then 1 in 20 (at least 2)."""
+    return 0 if count <= 10 else max(2, count // 20)
+
+
+def _has_best(key):
+    return 'lr' not in key.split('/')[0] and 'learning_rate' not in key
+
+
 class TrainingProgressDialog(QDialog):
     """Dialog showing YOLO training progress with metrics"""
-    
+
     def __init__(self, parent=None, instance_focused=False):
         super().__init__(parent)
         self.setWindowTitle("YOLO Training Progress")
         self.setModal(True)
-        self.setMinimumSize(800, 600)
-        
+        self.setMinimumSize(900, 700)
+
         self.instance_focused = instance_focused  # Track if this is instance-focused training
         self.training_worker = None
-        # Store metrics as lists of (epoch, value) tuples to keep them synchronized
-        # Support both mAP and IoU metric names
-        self.metrics_history = {
-            'train_loss': [],  # [(epoch, value), ...]
-            'val_loss': [],
-            'mAP50': [],  # Legacy/general training
-            'mAP50-95': [],
-            'Mask_IoU@0.5': [],  # Instance-focused training
-            'Mask_IoU@0.5:0.95': [],
-            'Box_IoU@0.5': [],
-            'Box_IoU@0.5:0.95': []
-        }
-        
+        self.history = {}  # name -> [(epoch, value), ...]
+        self.best = {}  # name -> (value, epoch)
+        self.latest = {}  # name -> value in the latest report
+        self.latest_epoch = None
+        self.saved_epoch = None  # the epoch saved as best.pt
+        self.saved_values = {}
+
         # Track completion status
         self.training_completed = False
         self.training_failed = False
         self.model_path = None
         self.final_metrics = {}
-        
+
         self.init_ui()
-        
+        screen = self.screen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            self.resize(min(1450, int(available.width() * 0.9)), min(1000, int(available.height() * 0.9)))
+
     def init_ui(self):
         """Initialize UI"""
         layout = QVBoxLayout(self)
-        
+
         # Status label
         self.status_label = QLabel("Initializing...")
         self.status_label.setFont(QFont("Arial", 12, QFont.Weight.Bold))
         layout.addWidget(self.status_label)
-        
+
         # Progress bar
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         layout.addWidget(self.progress_bar)
-        
-        # Current metrics group
-        metrics_group = QGroupBox("Current Metrics")
-        metrics_layout = QFormLayout()
-        
-        self.epoch_label = QLabel("0 / 0")
-        self.train_loss_label = QLabel("N/A")
-        self.val_loss_label = QLabel("N/A")
-        self.map50_label = QLabel("N/A")
-        self.map50_95_label = QLabel("N/A")
-        
-        metrics_layout.addRow("Epoch:", self.epoch_label)
-        metrics_layout.addRow("Train Loss:", self.train_loss_label)
-        metrics_layout.addRow("Val Loss:", self.val_loss_label)
-        
-        # Labels change based on training type
-        if self.instance_focused:
-            metrics_layout.addRow("Mask IoU@0.5:", self.map50_label)
-            metrics_layout.addRow("Mask IoU@0.5:0.95:", self.map50_95_label)
-        else:
-            metrics_layout.addRow("mAP50:", self.map50_label)
-            metrics_layout.addRow("mAP50-95:", self.map50_95_label)
-        
-        metrics_group.setLayout(metrics_layout)
-        layout.addWidget(metrics_group)
-        
-        # Training curves plot
-        self.figure = Figure(figsize=(8, 4))
+
+        # Training curves, then the numbers and the log; the dividers can be dragged.
+        self.figure = Figure(figsize=(12, 5))
         self.canvas = FigureCanvas(self.figure)
-        layout.addWidget(self.canvas)
-        
-        # Initialize empty plot
         self._init_empty_plot()
-        
-        # Log output
+
+        numbers_group = QGroupBox("Numbers")
+        numbers_layout = QVBoxLayout(numbers_group)
+        self.metrics_table = QTableWidget(0, 4)
+        self.metrics_table.setHorizontalHeaderLabels(['', 'This epoch', 'Best so far', 'Saved model'])
+        self.metrics_table.horizontalHeaderItem(3).setToolTip(
+            'The epoch saved as best.pt: the highest fitness so far. This is the model training keeps.')
+        self.metrics_table.verticalHeader().setVisible(False)
+        self.metrics_table.verticalHeader().setDefaultSectionSize(self.fontMetrics().height() + 6)
+        self.metrics_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.metrics_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.metrics_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        header = self.metrics_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in (1, 2, 3):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        numbers_layout.addWidget(self.metrics_table)
+
         log_group = QGroupBox("Training Log")
-        log_layout = QVBoxLayout()
-        
+        log_layout = QVBoxLayout(log_group)
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(150)
         self.log_text.setFont(QFont("Courier", 9))
         log_layout.addWidget(self.log_text)
-        
-        log_group.setLayout(log_layout)
-        layout.addWidget(log_group)
-        
+
+        lower = QSplitter(Qt.Orientation.Horizontal)
+        lower.addWidget(numbers_group)
+        lower.addWidget(log_group)
+        lower.setStretchFactor(0, 2)
+        lower.setStretchFactor(1, 3)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(self.canvas)
+        splitter.addWidget(lower)
+        splitter.setStretchFactor(0, 5)
+        splitter.setStretchFactor(1, 4)
+        layout.addWidget(splitter, 1)
+
         # Buttons
         button_layout = QHBoxLayout()
-        
+
         self.stop_btn = QPushButton("Stop Training")
         self.stop_btn.clicked.connect(self.stop_training)
         self.stop_btn.setEnabled(False)
         button_layout.addWidget(self.stop_btn)
-        
+
         button_layout.addStretch()
-        
+
         self.close_btn = QPushButton("Close")
         self.close_btn.clicked.connect(self.reject)
         self.close_btn.setEnabled(False)
         button_layout.addWidget(self.close_btn)
-        
+
         layout.addLayout(button_layout)
-        
+
     def set_worker(self, worker):
         """Set the training worker and connect signals"""
         self.training_worker = worker
-        
+
         worker.stage_update.connect(self.on_stage_update)
         worker.progress_update.connect(self.on_progress_update)
         worker.training_complete.connect(self.on_training_complete)
         worker.training_failed.connect(self.on_training_failed)
         worker.finished.connect(self.on_worker_finished)  # Connect to QThread's finished signal
-        
+
         self.stop_btn.setEnabled(True)
-    
+
     def stop_training(self):
         """Request training to stop"""
         if self.training_worker:
@@ -150,7 +223,7 @@ class TrainingProgressDialog(QDialog):
             self.stop_btn.setEnabled(False)
             # Enable close button immediately so user can close once worker stops
             self.close_btn.setEnabled(True)
-    
+
     @pyqtSlot()
     def on_worker_finished(self):
         """Handle worker thread finishing (for any reason)"""
@@ -161,57 +234,134 @@ class TrainingProgressDialog(QDialog):
                 # Training was stopped by user
                 self.status_label.setText("Training stopped by user")
                 self.log("Training stopped.")
-            
+
     @pyqtSlot(str)
     def on_stage_update(self, message):
         """Handle stage update"""
         self.status_label.setText(message)
         self.log(message)
-        
+
     @pyqtSlot(int, int, dict)
     def on_progress_update(self, epoch, total_epochs, metrics):
-        """Handle progress update"""
-        # Update progress bar
-        progress = int((epoch / total_epochs) * 100)
-        self.progress_bar.setValue(progress)
-        
-        # Update status
+        """One epoch's report: plot every value, update the numbers table, and log them."""
+        self.progress_bar.setValue(int((epoch / total_epochs) * 100) if total_epochs else 0)
         self.status_label.setText(f"Training: Epoch {epoch}/{total_epochs}")
-        
-        # Update metrics display
-        self.epoch_label.setText(f"{epoch} / {total_epochs}")
-        
+
+        metrics = metrics or {}
+        saved = self._record(epoch, metrics)
         if metrics:
-            if 'train_loss' in metrics:
-                self.train_loss_label.setText(f"{metrics['train_loss']:.4f}")
-            if 'val_loss' in metrics:
-                self.val_loss_label.setText(f"{metrics['val_loss']:.4f}")
-            
-            # Support both mAP (general) and IoU (instance-focused) metric names
-            if self.instance_focused:
-                # Instance-focused training: look for IoU metrics
-                if 'Mask_IoU@0.5' in metrics:
-                    self.map50_label.setText(f"{metrics['Mask_IoU@0.5']:.4f}")
-                if 'Mask_IoU@0.5:0.95' in metrics:
-                    self.map50_95_label.setText(f"{metrics['Mask_IoU@0.5:0.95']:.4f}")
-            else:
-                # General training: look for mAP metrics
-                if 'mAP50' in metrics:
-                    self.map50_label.setText(f"{metrics['mAP50']:.4f}")
-                if 'mAP50-95' in metrics:
-                    self.map50_95_label.setText(f"{metrics['mAP50-95']:.4f}")
-            
-            # Store metrics history as (epoch, value) tuples
-            metric_keys = ['train_loss', 'val_loss', 'mAP50', 'mAP50-95', 
-                          'Mask_IoU@0.5', 'Mask_IoU@0.5:0.95', 'Box_IoU@0.5', 'Box_IoU@0.5:0.95']
-            for key in metric_keys:
-                if key in metrics:
-                    self.metrics_history[key].append((epoch, metrics[key]))
-            
-            # Update plot
             self.update_plot()
-            
-        # Log
+            self._fill_table()
+        if any('/' in name for name in metrics):
+            self.log(self._epoch_log(epoch, total_epochs, metrics, saved))
+        else:
+            self.log(self._short_log(epoch, total_epochs, metrics))
+
+    def _record(self, epoch, metrics):
+        """Keep the epoch's values.
+
+        Returns None, or how this epoch became the saved model: 'better' fitness than before, or 'equal'.
+        Ultralytics replaces best.pt on equal fitness too, so the saved model is then this later epoch.
+        """
+        previous = self.saved_values.get('fitness')
+        self.latest, self.latest_epoch = dict(metrics), epoch
+        for name, value in metrics.items():
+            if name in NOT_LISTED or isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            self.history.setdefault(name, []).append((epoch, value))
+            if _has_best(name):
+                best = self.best.get(name)
+                if name == 'fitness':
+                    better = best is None or value >= best[0]  # as Ultralytics picks the saved model
+                else:
+                    better = best is None or (value < best[0] if _lower_is_better(name) else value > best[0])
+                if better:
+                    self.best[name] = (value, epoch)
+        fitness, best_fitness = metrics.get('fitness'), metrics.get('best_fitness')
+        if fitness is not None and best_fitness is not None and fitness == best_fitness:
+            self.saved_epoch, self.saved_values = epoch, dict(metrics)
+            return 'equal' if previous is not None and fitness <= previous else 'better'
+        return None
+
+    def _rows(self):
+        """(name, label, tip) for each value to list, in plotting order."""
+        rows, listed = [], set()
+        for panel in PANELS:
+            for line in panel.lines:
+                if line.key in self.history:
+                    tip = ROW_TIPS['loss'] if panel.axis == 'Loss' else (
+                        ROW_TIPS['recall_app'] if line.key.startswith('metrics/recall_conf') else
+                        ROW_TIPS['mAP'] if panel.axis == 'mAP' else '')
+                    rows.append((line.key, line.row, tip))
+                    listed.add(line.key)
+        if 'fitness' in self.history:
+            rows.append(('fitness', FITNESS_ROW, ROW_TIPS['fitness']))
+            listed.add('fitness')
+        # Anything else a trainer sends under its own name (learning rates are left out)
+        rows += [(name, name, '') for name in self.history
+                 if name not in listed and '/' not in name]
+        return rows
+
+    def _fill_table(self):
+        rows = self._rows()
+        table = self.metrics_table
+        table.setRowCount(len(rows))
+        saved = f'Saved model (epoch {self.saved_epoch})' if self.saved_epoch else 'Saved model'
+        table.horizontalHeaderItem(3).setText(saved)
+        table.horizontalHeaderItem(1).setText(f'Epoch {self.latest_epoch}' if self.latest_epoch else 'This epoch')
+        for row, (name, label, tip) in enumerate(rows):
+            best = self.best.get(name)
+            cells = (
+                label,
+                self._number(self.latest.get(name)),
+                f'{best[0]:.4f} (epoch {best[1]})' if best else '',
+                self._number(self.saved_values.get(name)),
+            )
+            for column, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if column:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if tip:
+                    item.setToolTip(tip)
+                table.setItem(row, column, item)
+
+    @staticmethod
+    def _number(value):
+        return '' if value is None else f'{value:.4f}'
+
+    def _epoch_log(self, epoch, total_epochs, metrics, saved):
+        """Every value of the epoch, a few lines per epoch."""
+        lines = [f"Epoch {epoch}/{total_epochs}"]
+        losses = []
+        for train, word in LOSS_WORDS.items():
+            validation = 'val/' + train.split('/', 1)[1]
+            if train in metrics or validation in metrics:
+                losses.append(f"{word} {self._number(metrics.get(train)) or '-'} / "
+                              f"{self._number(metrics.get(validation)) or '-'}")
+        if losses:
+            lines.append("  Loss (training / validation): " + ", ".join(losses))
+        for word in ('Box', 'Mask'):
+            values = [f"{line.legend} {metrics[line.key]:.4f}" for panel in PANELS if panel.group == word
+                      for line in panel.lines if line.key in metrics]
+            if values:
+                lines.append(f"  {word}: " + ", ".join(values))
+        if self.saved_epoch:
+            note = f"  Saved model (best.pt): epoch {self.saved_epoch}"
+            if saved == 'better':
+                note += f", new best (fitness {metrics['fitness']:.4f})"
+            elif saved == 'equal':
+                note += f", same fitness as the best before ({metrics['fitness']:.4f}), so best.pt is replaced"
+            else:
+                waited = epoch - self.saved_epoch
+                patience = metrics.get('patience')
+                note += f"; {waited} epoch{'s' if waited != 1 else ''} without improvement"
+                if patience is not None and patience < float('inf'):
+                    note += f", training stops at {int(patience)}"
+            lines.append(note)
+        return "\n".join(lines)
+
+    def _short_log(self, epoch, total_epochs, metrics):
+        """The one-line log the other trainings have always had."""
         log_msg = f"Epoch {epoch}/{total_epochs}"
         if metrics:
             log_msg += f" - Loss: {metrics.get('train_loss', 0):.4f}"
@@ -219,138 +369,95 @@ class TrainingProgressDialog(QDialog):
                 log_msg += f" - Mask IoU@0.5: {metrics.get('Mask_IoU@0.5', 0):.4f}"
             else:
                 log_msg += f" - mAP50: {metrics.get('mAP50', 0):.4f}"
-        self.log(log_msg)
-    
+        return log_msg
+
     def _init_empty_plot(self):
         """Initialize empty plot structure"""
-        # Create subplots
-        ax1 = self.figure.add_subplot(121)
-        ax2 = self.figure.add_subplot(122)
-        
-        # Set up loss plot
-        ax1.set_xlabel('Epoch')
-        ax1.set_ylabel('Loss')
-        ax1.set_title('Training & Validation Loss')
-        ax1.grid(True, alpha=0.3)
-        ax1.text(0.5, 0.5, 'Waiting for training data...', 
-                ha='center', va='center', transform=ax1.transAxes,
-                fontsize=10, color='gray')
-        
-        # Set up metric plot (mAP or IoU depending on training type)
-        ax2.set_xlabel('Epoch')
-        if self.instance_focused:
-            ax2.set_ylabel('IoU')
-            ax2.set_title('Validation Mask IoU')
-        else:
-            ax2.set_ylabel('mAP')
-            ax2.set_title('Validation mAP')
-        ax2.grid(True, alpha=0.3)
-        ax2.text(0.5, 0.5, 'Waiting for training data...', 
-                ha='center', va='center', transform=ax2.transAxes,
-                fontsize=10, color='gray')
-        
-        self.figure.tight_layout()
-        self.canvas.draw()
-        
-    def update_plot(self):
-        """Update training curves plot"""
         self.figure.clear()
-        
-        # Check if we have any metrics
-        has_data = any(len(v) > 0 for v in self.metrics_history.values())
-        if not has_data:
-            return
-            
-        # Create subplots
-        ax1 = self.figure.add_subplot(121)
-        ax2 = self.figure.add_subplot(122)
-        
-        # Plot losses
-        has_loss_data = False
-        if self.metrics_history['train_loss']:
-            epochs, values = zip(*self.metrics_history['train_loss'])
-            ax1.plot(epochs, values, 'b-', label='Train Loss', linewidth=2)
-            has_loss_data = True
-        if self.metrics_history['val_loss']:
-            epochs, values = zip(*self.metrics_history['val_loss'])
-            ax1.plot(epochs, values, 'r-', label='Val Loss', linewidth=2)
-            has_loss_data = True
-        
-        ax1.set_xlabel('Epoch')
-        ax1.set_ylabel('Loss')
-        ax1.set_title('Training Loss')
-        if has_loss_data:
-            ax1.legend()
-        ax1.grid(True, alpha=0.3)
-        
-        # Plot mAP or IoU depending on training type
-        has_map_data = False
-        if self.instance_focused:
-            # Instance-focused: plot IoU metrics
-            if self.metrics_history['Mask_IoU@0.5']:
-                epochs, values = zip(*self.metrics_history['Mask_IoU@0.5'])
-                ax2.plot(epochs, values, 'g-', label='Mask IoU@0.5', linewidth=2)
-                has_map_data = True
-            if self.metrics_history['Mask_IoU@0.5:0.95']:
-                epochs, values = zip(*self.metrics_history['Mask_IoU@0.5:0.95'])
-                ax2.plot(epochs, values, 'm-', label='Mask IoU@0.5:0.95', linewidth=2)
-                has_map_data = True
-            
-            ax2.set_xlabel('Epoch')
-            ax2.set_ylabel('IoU')
-            ax2.set_title('Validation Mask IoU')
-        else:
-            # General training: plot mAP metrics
-            if self.metrics_history['mAP50']:
-                epochs, values = zip(*self.metrics_history['mAP50'])
-                ax2.plot(epochs, values, 'g-', label='mAP50', linewidth=2)
-                has_map_data = True
-            if self.metrics_history['mAP50-95']:
-                epochs, values = zip(*self.metrics_history['mAP50-95'])
-                ax2.plot(epochs, values, 'm-', label='mAP50-95', linewidth=2)
-                has_map_data = True
-            
-            ax2.set_xlabel('Epoch')
-            ax2.set_ylabel('mAP')
-            ax2.set_title('Validation mAP')
-        if has_map_data:
-            ax2.legend()
-        ax2.grid(True, alpha=0.3)
-        
-        self.figure.tight_layout()
+        axis = self.figure.add_subplot(111)
+        axis.set_axis_off()
+        axis.text(0.5, 0.5, 'Waiting for the first epoch...', ha='center', va='center',
+                  transform=axis.transAxes, fontsize=10, color='gray')
         self.canvas.draw()
-        
+
+    def update_plot(self):
+        """One small chart per panel that has values, with the saved model's epoch marked."""
+        panels = [panel for panel in PANELS if any(line.key in self.history for line in panel.lines)]
+        if not panels:
+            return
+        self.figure.clear()
+        columns = len(panels) if len(panels) <= 2 else 3 if len(panels) <= 6 else 4
+        rows = -(-len(panels) // columns)
+        for index, panel in enumerate(panels):
+            axis = self.figure.add_subplot(rows, columns, index + 1)
+            colour, plotted, later = iter(LINE_COLOURS), 0, []
+            for line in panel.lines:
+                series_colour = next(colour)
+                if line.key not in self.history:
+                    continue
+                epochs, values = zip(*self.history[line.key])
+                later += values[_settling_epochs(len(values)):]
+                axis.plot(epochs, values, color=series_colour, linewidth=2,
+                          linestyle='--' if line.legend == VALIDATION else '-',
+                          marker='o' if len(epochs) == 1 else None, markersize=4, label=line.legend)
+                plotted += 1
+            if later and len(later) < sum(len(self.history[line.key]) for line in panel.lines if line.key in self.history):
+                # The first epochs can be far off (a validation mask loss of 7 against 1.3 later), which would
+                # flatten everything after them; scale to the later epochs and let the first ones leave the chart.
+                low, high = min(later), max(later)
+                margin = (high - low) * 0.08 or abs(high) * 0.05 or 0.05
+                axis.set_ylim(low - margin, high + margin)
+            if self.saved_epoch:
+                axis.axvline(self.saved_epoch, color=REFERENCE_INK, linestyle=':', linewidth=1)
+            axis.set_title(panel.title, fontsize=9)
+            axis.set_xlabel('Epoch', fontsize=8)
+            axis.set_ylabel(panel.axis, fontsize=8)
+            axis.tick_params(labelsize=7)
+            axis.xaxis.get_major_locator().set_params(integer=True)
+            axis.grid(True, alpha=0.3)
+            for side in ('top', 'right'):
+                axis.spines[side].set_visible(False)
+            if plotted > 1:
+                axis.legend(fontsize=7, frameon=False)
+        if self.saved_epoch:
+            self.figure.suptitle(f'Dotted line: the saved model (best.pt), epoch {self.saved_epoch}',
+                                 fontsize=8, color=REFERENCE_INK)
+        self.figure.tight_layout(rect=(0, 0, 1, 0.96) if self.saved_epoch else (0, 0, 1, 1))
+        self.canvas.draw()
+
     @pyqtSlot(str, dict)
     def on_training_complete(self, model_path, final_metrics):
         """Handle training completion"""
         self.training_completed = True
         self.model_path = model_path
         self.final_metrics = final_metrics
-        
+
         self.progress_bar.setValue(100)
         self.status_label.setText("✓ Training Complete!")
-        
+
         msg = f"Training complete!\nModel saved to: {model_path}\n\n"
+        if self.saved_epoch:
+            msg += f"Saved model: epoch {self.saved_epoch}, validated again after the last epoch.\n"
         msg += "Final Metrics:\n"
         for key, value in final_metrics.items():
             msg += f"  {key}: {value:.4f}\n"
-        
+
         self.log(msg)
-        
+
         self.stop_btn.setEnabled(False)
         self.close_btn.setEnabled(True)
-        
+
     @pyqtSlot(str)
     def on_training_failed(self, error_message):
         """Handle training failure"""
         self.training_failed = True
-        
+
         self.status_label.setText("✗ Training Failed")
         self.log(f"ERROR: {error_message}")
-        
+
         self.stop_btn.setEnabled(False)
         self.close_btn.setEnabled(True)
-        
+
     def log(self, message):
         """Append message to log"""
         self.log_text.append(message)

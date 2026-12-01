@@ -236,25 +236,74 @@ the Mac Studio was reported to run well at about 60 GB of memory.
   command runs without asking for a password. Before, the prompt sat unanswered
   in the terminal for the whole run and nothing was measured.
 
-#### What the second run showed
+#### What the second and third runs showed
 
 That full-resolution run (`bee_segmentation4`) started from the standard
 pretrained weights and stopped after 226 epochs (about 54 hours, 15 minutes an
 epoch), when early stopping (patience 50) found no improvement since epoch 176.
-Scored afterwards on the NVIDIA computer against the November 3072-pixel model
-(`bee_recovery_fp32_20261106`), each at its own image size, on the same frames:
+A third run (`bee_segmentation_fullres_after_3000px`) trained at 4096 with
+**Start From** set to the November 3072-pixel model
+(`bee_recovery_fp32_20261106`) and a learning rate of 0.0005. Early stopping
+ended it after 310 epochs (about 58 hours); its best epoch was 210.
 
-| Validation frames | Model | Mask mAP50 | Mask mAP50-95 | Box mAP50-95 |
-|---|---|---|---|---|
-| 3 Nov (37 frames, 719 bees) | November, 3072 | 0.927 | 0.711 | 0.740 |
-| 3 Nov (37 frames, 719 bees) | Mac, 4096 | 0.904 | 0.663 | 0.703 |
-| 25 Nov (40 frames, 846 bees) | November, 3072 | 0.926 | 0.696 | 0.728 |
-| 25 Nov (40 frames, 846 bees) | Mac, 4096 | 0.911 | 0.650 | 0.701 |
+Both Mac runs and the November model were trained with a batch size of 1. They
+were scored on the NVIDIA computer together with an older model,
+`bee_segmentation_june23`, which was trained in June 2026 at 1920 pixels with a
+batch size of 10 on the earlier test project's frames. Each model ran at its own
+image size with the settings **Run on Current Frame** uses (confidence 0.5,
+overlap 0.5), on the 25 Nov validation frames (40 frames, 846 bees), compared
+with the annotations at the frames' full size:
 
-The November model had about 630 epochs of training behind it, all on frames
-that leave out the held-out colonies; the Mac run was still improving slowly
-when it stopped. To see what full resolution adds, train at 4096 with **Start
-From** set to the November model (see the README's training section).
+| Model | Trained at | Bees found | Missed | Wrong detections | Box AP50 |
+|---|---|---|---|---|---|
+| June (`bee_segmentation_june23`) | 1920, batch size 10 | **789** | 57 | 20 | **0.972** |
+| November (`bee_recovery_fp32_20261106`) | 3072, batch size 1 | 661 | 185 | 16 | 0.877 |
+| Mac, from pretrained weights (`bee_segmentation4`) | 4096, batch size 1 | 564 | 282 | 11 | 0.888 |
+| Mac, from the November model (`bee_segmentation_fullres_after_3000px`) | 4096, batch size 1 | 608 | 238 | 11 | 0.842 |
+
+A bee counts as found when a detection's box overlaps its annotated box by at
+least half (IoU 0.5). Box AP50 is COCO's, computed from every detection down to
+confidence 0.001. These frames are the Mac runs' own validation frames, which
+chose their best epochs, so if anything the comparison favours the Mac models.
+On 13 validation frames from 2021 (449 bees), the June model also finds the
+most: 421 bees, against 355 to 367 for the other three. As far as the earlier
+project's records show, the June model did not train on any of these frames.
+
+**Why the training log ranked them the other way.** Ultralytics' own
+validator, whose scores the training log reports, put the November model first
+(mask mAP50-95 0.696 on these frames, against 0.650 for `bee_segmentation4`).
+Its average precision gives a model credit beyond the most bees it ever finds,
+so a model that misses more bees gains more. Computed both ways from the same
+detections, the credit to box AP50 was 0.007 for the June model, 0.024 for
+`bee_segmentation4`, 0.044 for the November model and 0.064 for the third run.
+Compare bee models by how many bees they find at the app's settings and by
+COCO's AP, not by the training log's mAP alone.
+
+**Why the newer models find fewer bees.** Most of the bees they miss are
+detected with too little confidence. On the 2021 frames, the November model
+missed 36 bees that the June model found, and it had detected 24 of them at
+confidence 0.06 to 0.46, below the 0.5 cut-off. The likely cause is the batch
+size of 1. With one image per training step, the model's batch-normalisation
+layers always normalise by that one image's statistics, but at prediction time
+they use averages stored over many images. Predicting with each image's own
+statistics instead, which matches how these models were trained, gave these
+counts on the 25 Nov frames:
+
+| Model | Bees found, as saved | Bees found, each image's own statistics |
+|---|---|---|
+| June (batch size 10) | 789 | 759 |
+| November | 661 | 749 |
+| Mac, from pretrained weights | 564 | 698 |
+| Mac, from the November model | 608 | 737 |
+
+The three batch-size-1 models recover most of the gap; the June model, trained
+in batches of 10, gets worse. This points strongly to batch size but does not
+prove it, because the June model also differs in image size, training frames and
+augmentation (mosaic 0.1). To test it, train at 1920 with a batch size of 8 to
+10 on the current frames. Full resolution runs at a batch size of 1 to fit in
+memory, so it carries the same handicap. Until a better model exists, the June model
+(`models/bee_segmentation_june23`) finds the most bees; run it with
+**Current-frame input** on **Model default**.
 
 ## 4. Install Application Dependencies
 

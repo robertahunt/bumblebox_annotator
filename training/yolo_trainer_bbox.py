@@ -15,6 +15,7 @@ from training.gpu import require_training_device
 from training.image_size import resolve_image_size
 from training.apple_gpu import assign_targets_on_cpu
 from .carbon_tracking import CarbonTrainingRun
+from .epoch_metrics import EpochReporter, final_metrics as saved_model_metrics
 
 try:
     from ultralytics import YOLO
@@ -53,6 +54,7 @@ class YOLOTrainingWorkerBBox(QThread):
         self.config = training_config
         self.should_stop = False
         self._last_carbon_metrics = {}
+        self._epoch_reporter = None
         
     def stop(self):
         """Request training to stop"""
@@ -304,70 +306,10 @@ class YOLOTrainingWorkerBBox(QThread):
                     if hasattr(trainer, 'train_loader') and hasattr(trainer.train_loader, 'dataset') else None
             )
         
-        # Train with callback for progress
-        class ProgressCallback:
-            def __init__(self, worker):
-                self.worker = worker
-                self.current_metrics = {}
-                self.current_epoch = 0
-                
-            def on_train_epoch_end(self, trainer):
-                if self.worker.should_stop:
-                    trainer.stop = True
-                    return
-                    
-                self.current_epoch = trainer.epoch + 1
-                
-                # Get training loss
-                if hasattr(trainer, 'tloss'):
-                    try:
-                        if hasattr(trainer.tloss, 'item'):
-                            self.current_metrics['train_loss'] = trainer.tloss.item()
-                        else:
-                            self.current_metrics['train_loss'] = float(trainer.tloss)
-                    except (ValueError, RuntimeError):
-                        if hasattr(trainer.tloss, 'mean'):
-                            self.current_metrics['train_loss'] = trainer.tloss.mean().item()
-                        else:
-                            self.current_metrics['train_loss'] = 0.0
-                
-            def on_val_end(self, validator):
-                """Called after validation completes"""
-                if self.worker.should_stop:
-                    return
-                
-                # Get validation metrics (detection only - no mask metrics)
-                if hasattr(validator, 'metrics') and validator.metrics is not None:
-                    val_metrics = validator.metrics
-                    
-                    # For detection models - box metrics
-                    if hasattr(val_metrics, 'box') and val_metrics.box is not None:
-                        box_metrics = val_metrics.box
-                        if hasattr(box_metrics, 'map50'):
-                            self.current_metrics['mAP50'] = float(box_metrics.map50)
-                        if hasattr(box_metrics, 'map'):
-                            self.current_metrics['mAP50-95'] = float(box_metrics.map)
-                        if hasattr(box_metrics, 'map75'):
-                            self.current_metrics['mAP75'] = float(box_metrics.map75)
-                
-                # Get total epochs
-                total_epochs = validator.args.epochs if hasattr(validator, 'args') else 50
-                
-                # Emit progress update
-                self.worker.progress_update.emit(
-                    self.current_epoch,
-                    total_epochs,
-                    self.current_metrics.copy()
-                )
-                
-                # Clear metrics for next epoch
-                self.current_metrics = {}
-        
-        # Add callbacks
-        callback = ProgressCallback(self)
-        model.add_callback('on_train_epoch_end', callback.on_train_epoch_end)
-        model.add_callback('on_val_end', callback.on_val_end)
-        
+        # Every loss and validation score of each epoch, for the training window
+        self._epoch_reporter = EpochReporter(self)
+        self._epoch_reporter.attach(model)
+
         training_name = self.config.get('name', 'bee_bbox_detection')
         carbon_run = CarbonTrainingRun(
             self.project_path,
@@ -412,6 +354,11 @@ class YOLOTrainingWorkerBBox(QThread):
     
     def _get_final_metrics(self, model_path):
         """Extract final metrics from trained model"""
+        if self._epoch_reporter and self._epoch_reporter.saved_model:
+            # The saved model's scores: Ultralytics checks best.pt once more after the last epoch.
+            metrics = saved_model_metrics(self._epoch_reporter.saved_model)
+            metrics.update(self._last_carbon_metrics)
+            return metrics
         try:
             # Load the model
             model = YOLO(str(model_path))

@@ -16,6 +16,7 @@ from training.image_size import resolve_image_size
 from training.apple_gpu import assign_targets_on_cpu
 from core.coco_masks import decode_segmentation
 from .carbon_tracking import CarbonTrainingRun
+from .epoch_metrics import EpochReporter, final_metrics as saved_model_metrics
 from collections import namedtuple
 
 # A trained model to continue from: its file, run folder name, training image size and epoch (1-based).
@@ -51,6 +52,7 @@ class YOLOTrainingWorker(QThread):
         self.should_stop = False
         self._last_carbon_metrics = {}
         self.start_weights = None  # checked trained model to continue from; None: standard weights
+        self._epoch_reporter = None
 
     def _check_start_weights(self):
         """Check the trained model chosen to start from, before any data is prepared.
@@ -394,81 +396,10 @@ class YOLOTrainingWorker(QThread):
             'augment': True,  # Image-only blur in the raster dataset
         }
         
-        # Train with callback for progress
-        class ProgressCallback:
-            def __init__(self, worker):
-                self.worker = worker
-                self.current_metrics = {}
-                self.current_epoch = 0
-                
-            def on_train_epoch_end(self, trainer):
-                if self.worker.should_stop:
-                    trainer.stop = True
-                    return
-                    
-                self.current_epoch = trainer.epoch + 1
-                
-                # Get training loss
-                if hasattr(trainer, 'tloss'):
-                    # tloss can be a tensor or scalar
-                    try:
-                        if hasattr(trainer.tloss, 'item'):
-                            # It's a tensor - convert to scalar
-                            self.current_metrics['train_loss'] = trainer.tloss.item()
-                        else:
-                            self.current_metrics['train_loss'] = float(trainer.tloss)
-                    except (ValueError, RuntimeError):
-                        # If it's a multi-element tensor, take the mean
-                        if hasattr(trainer.tloss, 'mean'):
-                            self.current_metrics['train_loss'] = trainer.tloss.mean().item()
-                        else:
-                            self.current_metrics['train_loss'] = 0.0
-                
-                # Note: Validation metrics will be updated in on_val_end callback
-                
-            def on_val_end(self, validator):
-                """Called after validation completes - this is where we get validation metrics"""
-                if self.worker.should_stop:
-                    return
-                
-                # Get validation metrics
-                if hasattr(validator, 'metrics') and validator.metrics is not None:
-                    val_metrics = validator.metrics
-                    
-                    # For segmentation models - box metrics
-                    if hasattr(val_metrics, 'box') and val_metrics.box is not None:
-                        box_metrics = val_metrics.box
-                        if hasattr(box_metrics, 'map50'):
-                            self.current_metrics['mAP50'] = float(box_metrics.map50)
-                        if hasattr(box_metrics, 'map'):
-                            self.current_metrics['mAP50-95'] = float(box_metrics.map)
-                    
-                    # For segmentation models - mask metrics
-                    if hasattr(val_metrics, 'seg') and val_metrics.seg is not None:
-                        seg_metrics = val_metrics.seg
-                        if hasattr(seg_metrics, 'map50'):
-                            self.current_metrics['mAP50_mask'] = float(seg_metrics.map50)
-                        if hasattr(seg_metrics, 'map'):
-                            self.current_metrics['mAP50-95_mask'] = float(seg_metrics.map)
-                
-                # Get total epochs from validator's parent trainer
-                total_epochs = validator.args.epochs if hasattr(validator, 'args') else 50
-                
-                # Emit progress update with both training and validation metrics
-                self.worker.progress_update.emit(
-                    self.current_epoch,
-                    total_epochs,
-                    self.current_metrics.copy()
-                )
-                
-                # Clear metrics for next epoch
-                self.current_metrics = {}
-        
-        # Add callbacks
-        callback = ProgressCallback(self)
-        model.add_callback('on_train_epoch_end', callback.on_train_epoch_end)
-        model.add_callback('on_val_end', callback.on_val_end)
-        
+        # Every loss and validation score of each epoch, for the training window
+        self._epoch_reporter = EpochReporter(self)
+        self._epoch_reporter.attach(model)
+
         from training.raster_masks import RasterSegmentationTrainer, raster_training_options
         training_params.update(raster_training_options())
         self.stage_update.emit(
@@ -516,31 +447,7 @@ class YOLOTrainingWorker(QThread):
         return best_model_path
         
     def _get_final_metrics(self, model_path):
-        """Get final validation metrics"""
-        try:
-            model = YOLO(str(model_path))
-            # Get results directory
-            results_dir = model_path.parent.parent
-            results_file = results_dir / 'results.csv'
-            
-            if results_file.exists():
-                try:
-                    import pandas as pd
-                    df = pd.read_csv(results_file)
-                    last_row = df.iloc[-1]
-                    
-                    metrics = {
-                        'mAP50': float(last_row.get('metrics/mAP50(B)', 0)),
-                        'mAP50-95': float(last_row.get('metrics/mAP50-95(B)', 0)),
-                        'precision': float(last_row.get('metrics/precision(B)', 0)),
-                        'recall': float(last_row.get('metrics/recall(B)', 0)),
-                    }
-                    metrics.update(self._last_carbon_metrics)
-                    return metrics
-                except ImportError:
-                    print("pandas not available, skipping metrics parsing")
-            
-        except Exception as e:
-            print(f"Could not load final metrics: {e}")
-            
-        return dict(self._last_carbon_metrics)
+        """The saved model's validation scores (Ultralytics checks best.pt once more after the last epoch)."""
+        metrics = saved_model_metrics(self._epoch_reporter.saved_model) if self._epoch_reporter else {}
+        metrics.update(self._last_carbon_metrics)
+        return metrics
