@@ -28,7 +28,7 @@ from core.annotation_scope import split_annotations
 from core.brood_inference import BroodVideoWriter, brood_evidence, brood_model_classes, paint_brood_overlay
 from core.categories import (BROOD_CATEGORIES, STANDARD_BROOD_CATEGORIES, QUEEN_BROOD_CATEGORIES,
                              CATEGORIES, CATEGORY_COLORS, BROOD_MODEL_LABEL, BROOD_MAP_LABELS,
-                             BROOD_UNRESOLVED_LABEL, training_categories)
+                             BROOD_UNRESOLVED_LABEL, LEGACY_BROOD_MODEL_CATEGORIES, training_categories)
 from core.coco_masks import decode_segmentation
 from core.instance_tracker import Detection
 from core.project_manager import ProjectManager
@@ -45,8 +45,8 @@ def stage_masks():
     masks = []
     for i in range(len(BROOD_CATEGORIES)):
         mask = np.zeros((64, 64), np.uint8)
-        mask[8:56, 2 + 7 * i:7 + 7 * i] = 1
-        mask[22:26, 3 + 7 * i:5 + 7 * i] = 0
+        mask[8:56, 2 + 6 * i:6 + 6 * i] = 1
+        mask[22:26, 3 + 6 * i:5 + 6 * i] = 0
         masks.append(mask)
     return masks
 
@@ -68,11 +68,17 @@ class BroodAnnotationTests(unittest.TestCase):
     def test_category_ids_and_frame_scope(self):
         self.assertEqual(CATEGORIES[:4], ('bee', 'hive', 'chamber', 'pollen'))
         self.assertEqual(CATEGORIES[4:9], STANDARD_BROOD_CATEGORIES)
-        self.assertEqual(CATEGORIES[9:12], QUEEN_BROOD_CATEGORIES)
+        # Queen brood stages keep the IDs they had; eggs and eggs-to-larvae come after nectar.
+        self.assertEqual(CATEGORIES[9:], ('queen_brood_middle', 'queen_brood_middle_late', 'queen_brood_late',
+                                          'nectar', 'queen_brood_early', 'queen_brood_early_middle'))
+        self.assertEqual(QUEEN_BROOD_CATEGORIES, ('queen_brood_early', 'queen_brood_early_middle',
+                                                  'queen_brood_middle', 'queen_brood_middle_late',
+                                                  'queen_brood_late'))
+        self.assertEqual(BROOD_CATEGORIES, CATEGORIES[4:12] + CATEGORIES[13:])
         self.assertEqual(training_categories('brood'), BROOD_CATEGORIES)
         for scope in ('frame', 'video'):
             frame, shared = split_annotations(self.annotations(), {'hive_annotation_scope': scope})
-            self.assertEqual(len(frame), 8)
+            self.assertEqual(len(frame), 10)
             self.assertFalse(shared)
 
     def test_canvas_overlap_color_visibility_and_roundtrip(self):
@@ -111,7 +117,19 @@ class BroodAnnotationTests(unittest.TestCase):
         path.write_text(json.dumps(info))
         manager = AnnotationManager()
         manager.load_project(self.root)
-        self.assertEqual(manager.class_names, old_classes + list(QUEEN_BROOD_CATEGORIES) + ['nectar'])
+        self.assertEqual(manager.class_names, old_classes + list(CATEGORIES[9:]))
+
+    def test_project_with_three_queen_stages_appends_queen_eggs_after_nectar(self):
+        ProjectManager().create_project(self.root, 'eight brood stages')
+        path = self.root / 'annotations/project.json'
+        info = json.loads(path.read_text())
+        old_classes = list(CATEGORIES[:13])
+        self.assertEqual(old_classes[-1], 'nectar')
+        info['classes'] = old_classes
+        path.write_text(json.dumps(info))
+        manager = AnnotationManager()
+        manager.load_project(self.root)
+        self.assertEqual(manager.class_names, old_classes + ['queen_brood_early', 'queen_brood_early_middle'])
 
     def test_canvas_category_menu_reclassifies_brood_as_queen_without_copying(self):
         canvas = ImageCanvas()
@@ -132,7 +150,7 @@ class BroodAnnotationTests(unittest.TestCase):
         change = menu.actions()[0].menu()
         queen = next(a.menu() for a in change.actions() if a.text() == 'Queen brood')
         self.assertEqual([a.data() for a in queen.actions()], list(QUEEN_BROOD_CATEGORIES))
-        queen.actions()[0].trigger()
+        next(a for a in queen.actions() if a.data() == 'queen_brood_middle').trigger()
         annotations = canvas.get_annotations()
         self.assertEqual(len(annotations), 1)
         self.assertEqual(annotations[0]['mask_id'], 22)
@@ -216,14 +234,17 @@ class BroodAnnotationTests(unittest.TestCase):
     def test_source_export_and_multiclass_conversion(self):
         path = self.prepare_dataset()
         data = json.loads(path.read_text())
-        self.assertEqual([c['name'] for c in data['categories']][4:12], list(BROOD_CATEGORIES))
+        self.assertEqual([c['name'] for c in data['categories']], list(CATEGORIES))
+        self.assertEqual([c['id'] for c in data['categories'] if c['name'] == 'queen_brood_early_middle'],
+                         [len(CATEGORIES)])
         worker = YOLOTrainingWorker(self.root, {'model_type': 'brood', 'brood_reviewed': True})
         _, dataset_path = worker._prepare_yolo_dataset()
         config = yaml.safe_load(dataset_path.read_text())
-        self.assertEqual(config['nc'], 8)
+        self.assertEqual(config['nc'], 10)
         self.assertEqual(config['names'], dict(enumerate(BROOD_CATEGORIES)))
+        self.assertEqual(config['names'][8], 'queen_brood_early')
         record = json.loads(next((self.root / 'yolo_format/labels/train').glob('*.json')).read_text())
-        self.assertEqual([i['cls'] for i in record['instances']], list(range(8)))
+        self.assertEqual([i['cls'] for i in record['instances']], list(range(10)))
         for item, mask in zip(record['instances'], stage_masks()):
             np.testing.assert_array_equal(decode_segmentation(item['segmentation'], 64, 64), mask)
 
@@ -251,7 +272,7 @@ class BroodAnnotationTests(unittest.TestCase):
             worker._prepare_yolo_dataset()
         self.assertFalse((self.root / 'yolo_format').exists())
 
-    def test_eight_class_training_checkpoint(self):
+    def test_ten_class_training_checkpoint(self):
         self.prepare_dataset()
         worker = YOLOTrainingWorker(self.root, {'model_type': 'brood', 'brood_reviewed': True})
         _, path = worker._prepare_yolo_dataset()
@@ -263,7 +284,7 @@ class BroodAnnotationTests(unittest.TestCase):
                         batch=2, workers=0, device='cpu', amp=False, pretrained=False,
                         plots=False, project=str(self.root / 'runs'), name='brood', **raster_training_options())
         reloaded = YOLO(str(model.trainer.best))
-        self.assertEqual(brood_model_classes(reloaded), {i: i + 1 for i in range(8)})
+        self.assertEqual(brood_model_classes(reloaded), {i: i + 1 for i in range(10)})
 
 
 class BroodHistoryTests(unittest.TestCase):
@@ -345,17 +366,21 @@ class BroodHistoryTests(unittest.TestCase):
     def test_legacy_models_and_reordered_classes_keep_stable_evidence_values(self):
         legacy = SimpleNamespace(task='segment', names=list(STANDARD_BROOD_CATEGORIES))
         self.assertEqual(brood_model_classes(legacy), {i: i + 1 for i in range(5)})
+        eight = SimpleNamespace(task='segment', names=list(LEGACY_BROOD_MODEL_CATEGORIES[0]))
+        self.assertEqual(len(eight.names), 8)
+        self.assertEqual(brood_model_classes(eight), {i: i + 1 for i in range(8)})
         names = dict(enumerate(reversed(BROOD_CATEGORIES)))
         model = SimpleNamespace(task='segment', names=names)
         self.assertEqual(brood_model_classes(model),
                          {i: BROOD_CATEGORIES.index(name) + 1 for i, name in names.items()})
-        for names in (QUEEN_BROOD_CATEGORIES, BROOD_CATEGORIES[:-1], (*BROOD_CATEGORIES[:-1], 'bee')):
+        for names in (QUEEN_BROOD_CATEGORIES, BROOD_CATEGORIES[:-1], (*BROOD_CATEGORIES[:-1], 'bee'),
+                      (*STANDARD_BROOD_CATEGORIES, 'queen_brood_early', 'queen_brood_early_middle')):
             with self.assertRaises(ValueError):
                 brood_model_classes(SimpleNamespace(task='segment', names=names))
 
     def test_queen_prediction_maps_and_overlap_preserve_unresolved_value(self):
         self.assertEqual(BROOD_UNRESOLVED_LABEL, 7)
-        self.assertEqual(list(BROOD_MAP_LABELS.values()), [2, 3, 4, 5, 6, 8, 9, 10])
+        self.assertEqual([BROOD_MAP_LABELS[c] for c in BROOD_CATEGORIES], [2, 3, 4, 5, 6, 8, 9, 10, 11, 12])
         for category in QUEEN_BROOD_CATEGORIES:
             with self.subTest(category=category):
                 history = TemporalBroodMap(resolution=(16, 16))
@@ -367,7 +392,7 @@ class BroodHistoryTests(unittest.TestCase):
                 self.assertTrue(np.all(labels == raw_class + 1))
                 for time in (0, 1):
                     snap = history.update('queen', 0, self.chamber, labels, [], (16, 16), time)
-                self.assertEqual(snap['probability'].shape, (9, 16, 16))
+                self.assertEqual(snap['probability'].shape, (11, 16, 16))
                 self.assertTrue(np.all(snap['labels'] == BROOD_MAP_LABELS[category]))
                 bee = Detection(np.array([4, 4, 12, 12]))
                 overlap = history.bee_overlap(snap, bee, self.chamber, (16, 16))
@@ -400,11 +425,15 @@ class BroodHistoryTests(unittest.TestCase):
             writer.close(complete=True)
             with zipfile.ZipFile(Path(temp) / 'queen_brood_maps.zip') as archive:
                 metadata = json.loads(archive.read('metadata.json'))
-                self.assertEqual(metadata['schema_version'], 2)
+                self.assertEqual(metadata['schema_version'], 3)
                 self.assertEqual(metadata['labels']['queen_brood_late'], 10)
                 self.assertEqual(metadata['labels']['brood_stage_unresolved'], 7)
                 self.assertEqual(metadata['probability_channels'], ['background', *BROOD_CATEGORIES])
                 self.assertEqual(metadata['observed_labels']['queen_brood_late'], 8)
+                self.assertEqual(metadata['observed_labels']['queen_brood_early'], 9)
+                self.assertEqual(metadata['observed_labels']['queen_brood_early_middle'], 10)
+                self.assertEqual(metadata['labels']['queen_brood_early'], 11)
+                self.assertEqual(metadata['labels']['queen_brood_early_middle'], 12)
                 self.assertEqual(metadata['model_classes'], list(BROOD_CATEGORIES))
                 with np.load(io.BytesIO(archive.read('frame_000002_chamber_0.npz'))) as snap:
                     self.assertTrue(np.all(snap['observed_labels'] == 8))
@@ -458,6 +487,30 @@ class BroodHistoryTests(unittest.TestCase):
             processor._brood_writer.close(complete=True)
             self.assertTrue(model.kwargs['retina_masks'])
             self.assertTrue((Path(temp) / 'brood/video_brood_maps.zip').exists())
+
+    def test_eight_class_model_logs_missing_queen_stages_and_records_its_classes(self):
+        from core.batch_video_processor import BatchVideoProcessor
+        frame = np.full((16, 16, 3), 80, np.uint8)
+        eight = LEGACY_BROOD_MODEL_CATEGORIES[0]
+        class Model:
+            task = 'segment'
+            names = dict(enumerate(eight))
+            def __call__(self, image, **kwargs):
+                return [Results(image, 'test', self.names, boxes=torch.zeros((0, 6)))]
+        with tempfile.TemporaryDirectory() as temp:
+            processor = BatchVideoProcessor(Path(temp) / 'video.mp4', 'video', None, None, None,
+                                            None, .25, .5, enable_aruco=False, output_folder=Path(temp),
+                                            brood_model=Model(), temporal_brood_map=self.history)
+            processor.video_fps = 6
+            with patch.object(processor, '_log') as log:
+                processor._process_brood_frame(frame, 1, {0: self.chamber}, [])
+            processor._brood_writer.close(complete=True)
+            messages = ' '.join(str(call.args[0]) for call in log.call_args_list)
+            self.assertIn('Legacy 8-class brood model', messages)
+            self.assertIn('Queen brood: eggs, Queen brood uncertain: eggs to larvae', messages)
+            with zipfile.ZipFile(Path(temp) / 'brood/video_brood_maps.zip') as archive:
+                metadata = json.loads(archive.read('metadata.json'))
+            self.assertEqual(metadata['model_classes'], list(eight))
 
     def test_batch_refuses_resume_or_existing_data(self):
         from gui.batch_video_inference_worker import BatchVideoInferenceWorker

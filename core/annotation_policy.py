@@ -22,14 +22,19 @@ def category_policies(info):
     if policy and policy.get('version') != 1:
         raise ValueError('Unsupported annotation policy version. Update the app before editing this project.')
     local = frame_categories(info)
+    saved = policy.get('categories', {})
+    # All brood stages share one meaning (the dialog sets them together), so a stage added after
+    # the policy was saved takes the meaning its saved stages agree on, without re-confirmation.
+    brood_meanings = {saved[c].get('meaning', 'unconfirmed') for c in BROOD_CATEGORIES if c in saved}
+    brood_default = next(iter(brood_meanings)) if len(brood_meanings) == 1 else 'unconfirmed'
     result = {}
     for category in CATEGORIES:
         scope = 'frame' if category in local else 'video'
-        entry = policy.get('categories', {}).get(category, {})
+        entry = saved.get(category, {})
         if entry.get('scope', scope) != scope:
             raise ValueError(f'{category_label(category)} policy conflicts with stored annotation scope. '
                              'Use project import for scope conversion, not a metadata change.')
-        meaning = entry.get('meaning', 'unconfirmed')
+        meaning = entry.get('meaning', brood_default if category in BROOD_CATEGORIES else 'unconfirmed')
         if meaning not in MEANINGS:
             raise ValueError(f'Unknown label meaning for {category}: {meaning}')
         result[category] = {'scope': scope, 'meaning': meaning}

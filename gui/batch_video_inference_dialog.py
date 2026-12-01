@@ -15,6 +15,8 @@ from PyQt6.QtGui import QFont
 from pathlib import Path
 from datetime import datetime
 
+from core.categories import BROOD_CATEGORIES
+
 
 DEFAULT_POLLEN_MODEL_PATH = "/home/august/Dropbox/bee_annotator/projects/test_august_june25/models/pollen_segmentation_jun23/weights/best.pt"
 
@@ -258,7 +260,7 @@ class BatchVideoInferenceConfigDialog(QDialog):
         self.brood_model_edit = QLineEdit()
         self.brood_model_edit.setReadOnly(True)
         self.brood_model_edit.setToolTip(
-            'Experimental eight-class appearance model including queen brood; legacy five-class models also supported. '
+            f'Experimental {len(BROOD_CATEGORIES)}-class appearance model including queen brood; legacy eight- and five-class models also supported. '
             'Requires an empty output folder and Resume disabled. '
             'Creates separate history-informed brood maps; does not infer chronological age.')
         brood_layout.addWidget(self.brood_model_edit)

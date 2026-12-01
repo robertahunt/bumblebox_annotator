@@ -12,7 +12,7 @@ import numpy as np
 from core.annotation import AnnotationManager
 from core.annotation_policy import (category_policies, default_policy, policy_needs_confirmation,
                                     save_policy, temporal_support)
-from core.categories import CATEGORIES
+from core.categories import BROOD_CATEGORIES, CATEGORIES
 from core.contributors import new_session
 from core.import_review import (REVIEW_FILE, complete_review, read_reviews, require_reviewed,
                                review_rows, review_status, validate_coco_reviews)
@@ -72,6 +72,28 @@ class AnnotationPolicyTests(PolicyFixture):
         self.assertTrue(policy_needs_confirmation({'project_info': info}))
         info['annotation_policy']['categories']['queen_brood_late']['meaning'] = 'visible'
         self.assertTrue(policy_needs_confirmation(info))
+
+    def test_brood_stages_added_later_take_the_saved_brood_meaning(self):
+        info = deepcopy(self.source_info)
+        saved = info['annotation_policy']['categories']
+        added = ('queen_brood_early', 'queen_brood_early_middle')
+        for category in added:
+            saved.pop(category)
+        for meaning in ('visible', 'full_extent'):
+            with self.subTest(meaning=meaning):
+                for category in set(BROOD_CATEGORIES) - set(added):
+                    saved[category]['meaning'] = meaning
+                policies = category_policies(info)
+                for category in added:
+                    self.assertEqual(policies[category], {'scope': 'frame', 'meaning': meaning})
+                self.assertFalse(policy_needs_confirmation(info))
+        # Saved brood stages that disagree give nothing to inherit.
+        saved['brood_late']['meaning'] = 'visible'
+        self.assertEqual(category_policies(info)['queen_brood_early']['meaning'], 'unconfirmed')
+        self.assertTrue(policy_needs_confirmation(info))
+        # A saved entry for the stage itself still wins.
+        saved['queen_brood_early'] = {'scope': 'frame', 'meaning': 'visible'}
+        self.assertEqual(category_policies(info)['queen_brood_early']['meaning'], 'visible')
 
     def test_new_and_legacy_intent_are_distinct(self):
         self.assertEqual(category_policies(self.source_info)['hive'], {'scope': 'frame', 'meaning': 'visible'})

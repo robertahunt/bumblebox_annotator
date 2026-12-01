@@ -9,7 +9,7 @@ import zipfile
 import cv2
 import numpy as np
 
-from core.categories import (BROOD_CATEGORIES, STANDARD_BROOD_CATEGORIES, CATEGORY_COLORS,
+from core.categories import (BROOD_CATEGORIES, LEGACY_BROOD_MODEL_CATEGORIES, CATEGORY_COLORS,
                              BROOD_MAP_LABELS, BROOD_UNRESOLVED_LABEL)
 
 
@@ -17,10 +17,10 @@ def brood_model_classes(model):
     names = model.names
     items = names.items() if isinstance(names, dict) else enumerate(names)
     classes = {int(key): str(name) for key, name in items}
-    supported = (sorted(BROOD_CATEGORIES), sorted(STANDARD_BROOD_CATEGORIES))
+    supported = [sorted(stages) for stages in (BROOD_CATEGORIES, *LEGACY_BROOD_MODEL_CATEGORIES)]
     if getattr(model, 'task', None) != 'segment' or sorted(classes.values()) not in supported:
-        raise ValueError('Brood Model must be an eight-class brood segmentation checkpoint '
-                         '(including queen brood) or a legacy five-class brood checkpoint')
+        raise ValueError(f'Brood Model must be a {len(BROOD_CATEGORIES)}-class brood segmentation checkpoint '
+                         '(including queen brood) or a legacy eight- or five-class brood checkpoint')
     return {key: BROOD_CATEGORIES.index(name) + 1 for key, name in classes.items()}
 
 
@@ -75,7 +75,7 @@ class BroodVideoWriter:
         self.preview = preview
         self.preview_limit = preview_limit
         self.chamber_ids = None
-        self.metadata = dict(schema_version=2, experimental=True, video_id=video_id, context=context,
+        self.metadata = dict(schema_version=3, experimental=True, video_id=video_id, context=context,
                              classes=list(BROOD_CATEGORIES), resolution=temporal_map.resolution,
                              model_classes=list(BROOD_CATEGORIES if model_classes is None else model_classes),
                              labels={'unknown': 0, 'background': 1,

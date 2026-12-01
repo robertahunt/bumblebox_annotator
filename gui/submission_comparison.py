@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QRadioButton, QSlider, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from core.annotation_work import task_mask_categories
-from core.categories import CATEGORIES, category_label
+from core.categories import DISPLAY_CATEGORIES, category_label
 from core.submission_comparison import comparison_preview
 from gui.project_sync_dialog import SyncProgressDialog
 
@@ -85,7 +85,7 @@ class SubmissionComparisonDialog(QDialog):
         # Keypoints are not drawn here; a keypoint-only task shows the bees they belong to.
         self.categories.addItem('Assigned task', task_mask_categories(plan.entry.get('task')) or ('bee',))
         self.categories.addItem('All mask types', None)
-        for category in CATEGORIES:
+        for category in DISPLAY_CATEGORIES:
             self.categories.addItem(category_label(category), (category,))
         controls.addWidget(self.categories, 1)
         self.masks = QCheckBox('Masks / boxes')

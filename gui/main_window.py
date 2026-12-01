@@ -76,7 +76,7 @@ from .workspaces import WorkspaceController
 from core.video_processor import VideoProcessor
 from core.annotation import AnnotationManager
 from core.annotation_snapshot import AnnotationSnapshot, SnapshotSave
-from core.categories import CATEGORIES, BROOD_CATEGORIES, BROOD_SHORT_LABELS, BROOD_MODEL_LABEL, category_label, training_categories
+from core.categories import CATEGORIES, DISPLAY_CATEGORIES, BROOD_CATEGORIES, BROOD_SHORT_LABELS, BROOD_MODEL_LABEL, category_label, training_categories
 from gui.category_menu import add_category_menu_actions
 from core.annotation_scope import split_annotations, merge_annotations, frame_categories
 from core.annotation_copy import training_copy_targets, selected_copy_masks, merge_copied_masks
@@ -569,7 +569,7 @@ class MainWindow(QMainWindow):
 
     def _init_done_counter_overlay(self):
         """Create a small automatic instance counter over the canvas viewport."""
-        self.done_counter_categories = CATEGORIES
+        self.done_counter_categories = DISPLAY_CATEGORIES
         self.done_counter_saved_counts = self._zero_annotation_counts()
         self.done_counter_session_baseline_counts = self._zero_annotation_counts()
         self.done_counter_saved_counts_dirty = True

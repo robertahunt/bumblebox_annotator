@@ -79,12 +79,12 @@ class NectarWorkflowTests(unittest.TestCase):
         ProjectManager().create_project(self.root, 'old project')
         path = self.root / 'annotations/project.json'
         info = json.loads(path.read_text())
-        old = list(CATEGORIES[:-1]) + ['custom_category']
+        old = list(CATEGORIES[:12]) + ['custom_category']  # Saved before nectar existed.
         info['classes'] = old
         path.write_text(json.dumps(info))
         manager = AnnotationManager()
         manager.load_project(self.root)
-        self.assertEqual(manager.class_names, old + ['nectar'])
+        self.assertEqual(manager.class_names, old + ['nectar', 'queen_brood_early', 'queen_brood_early_middle'])
         for scope in ('frame', 'video'):
             ann = {'category': 'nectar', 'mask_id': 1, 'mask': nectar_mask()}
             frame, shared = split_annotations([ann], {'hive_annotation_scope': scope})

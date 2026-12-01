@@ -21,7 +21,7 @@ except ImportError:
 
 from core.brood_inference import BroodVideoWriter, brood_model_classes, brood_evidence
 from core.gpu import gpu_memory_in_use, release_gpu_memory, synchronize_gpu
-from core.categories import BROOD_CATEGORIES
+from core.categories import BROOD_CATEGORIES, category_label
 from core.instance_tracker import Detection
 from core.marker_detector import MarkerDetector
 from core.temporal_hive_prior import TemporalHiveOverlap, TemporalChamberStabilizer
@@ -1182,9 +1182,11 @@ class BatchVideoProcessor:
         if self._brood_writer is None:
             context = self.brood_context_id
             model_classes = [BROOD_CATEGORIES[index - 1] for index in sorted(self._brood_classes.values())]
-            if len(model_classes) < len(BROOD_CATEGORIES):
-                self._log('Legacy five-class brood model: queen brood is not distinguished. '
-                          'Train an eight-class brood model for queen-specific results.')
+            missing = [category_label(name) for name in BROOD_CATEGORIES if name not in model_classes]
+            if missing:
+                self._log(f'Legacy {len(model_classes)}-class brood model: it cannot find '
+                          f'{", ".join(missing)}. Train a {len(BROOD_CATEGORIES)}-class brood model '
+                          'for those stages.')
             if self.video_start_time_seconds is None:
                 # Without a wall-clock timestamp, never mix histories from different videos.
                 context = str(Path(self.video_path).resolve())

@@ -15,6 +15,7 @@ os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
 from PyQt6.QtCore import QCoreApplication, QSettings
 
 from gui.batch_video_inference_worker import BatchVideoInferenceWorker
+from core.categories import BROOD_CATEGORIES
 
 
 DEFAULT_SWEEP_OVERRIDES = {
@@ -164,7 +165,7 @@ def parse_args():
     parser.add_argument("--bee-model", type=Path, default=saved["bee_model"] or Path("best.pt"))
     parser.add_argument("--hive-model", type=Path, default=saved["hive_model"])
     parser.add_argument("--pollen-model", type=Path, default=saved["pollen_model"])
-    parser.add_argument("--brood-model", type=Path, help="Experimental eight-class brood model including queen brood (legacy five-class models supported); requires a fresh output folder (no resume)")
+    parser.add_argument("--brood-model", type=Path, help=f"Experimental {len(BROOD_CATEGORIES)}-class brood model including queen brood (legacy eight- and five-class models supported); requires a fresh output folder (no resume)")
     parser.add_argument("--chamber-model", type=Path, default=saved["chamber_model"])
     parser.add_argument("--tag-map", type=Path, default=saved["tag_map"], help="Simple allowlist or per-MC-pair CSV")
     parser.add_argument("--exclude-tags", type=Path, default=saved["exclude_tags"])

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Set, Tuple
 
 from core.annotation_scope import frame_categories, read_project_info
-from core.categories import CATEGORIES, category_label
+from core.categories import DISPLAY_CATEGORIES, category_label
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -722,7 +722,7 @@ class ProjectOverviewDialog(QDialog):
     def _frame_object_counts(self, video_ids: Iterable[str], split: str) -> Dict:
         local = frame_categories(read_project_info(self.project_path)) - {'bee'}
         counts = {category: {'total': 0, 'masks': 0, 'bbox_only': 0, 'videos': 0}
-                  for category in CATEGORIES if category in local}
+                  for category in DISPLAY_CATEGORIES if category in local}
         for video_id in video_ids:
             video_categories = set()
             for index in self._selected_frame_ids(video_id, split):

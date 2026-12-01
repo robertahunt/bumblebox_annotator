@@ -100,7 +100,7 @@ class BroodVisibilityTests(unittest.TestCase):
                     self.assert_group(toolbar, name, enabled)
                     self.assertEqual(individual[-1], (category, False))
         self.assertFalse(batches)
-        self.assertEqual(len(individual), 16)
+        self.assertEqual(len(individual), 2 * sum(map(len, GROUPS.values())))
 
     def test_partial_click_enables_all_then_next_click_disables_all(self):
         toolbar = self.toolbar()

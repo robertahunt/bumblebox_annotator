@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                             QVBoxLayout, QWidget)
 
 from core.annotation_scope import frame_categories, read_project_info
-from core.categories import CATEGORIES, category_label
+from core.categories import DISPLAY_CATEGORIES, category_label
 from core.project_import import inspect_project, prepare_import
 from gui.project_sync_dialog import SyncProgressDialog
 
@@ -146,7 +146,7 @@ class ProjectImportDialog(QDialog):
         self.categories.setMinimumWidth(225)
         self.categories.setWordWrap(True)
         self.categories.setTextElideMode(Qt.TextElideMode.ElideNone)
-        for category in CATEGORIES:
+        for category in DISPLAY_CATEGORIES:
             item = QListWidgetItem(category_label(category))
             item.setData(Qt.ItemDataRole.UserRole, category)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)

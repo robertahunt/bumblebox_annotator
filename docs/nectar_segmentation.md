@@ -39,4 +39,4 @@ Review predictions before saving or reusing them as training labels.
 This addition covers annotation, saving/reloading, COCO export, segmentation
 training, and current-frame inference. It does not add a nectar model to Batch
 Video Inference, nectar-contact measurements, or a temporal nectar map. Nectar
-is not added to the eight-class brood model or the bbox-only training workflow.
+is not added to the brood model or the bbox-only training workflow.

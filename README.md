@@ -202,7 +202,7 @@ bee_annotator/
 ## Experimental Brood Workflow
 
 See [Brood Segmentation](docs/brood_segmentation.md) for visible-only brood labels,
-eight-class training (including queen brood), and optional experimental history-informed batch maps.
+ten-class training (including queen brood), and optional experimental history-informed batch maps.
 
 ## License
 
