@@ -158,9 +158,12 @@ class TrainingMaskCopyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Select'):
             selected_copy_masks([], [], self.manager.project_info)
 
-    def test_queen_brood_can_copy_as_frame_specific_mask_in_legacy_projects(self):
+    def test_queen_brood_copies_to_frames_only_where_hive_is_per_frame(self):
         source = annotation(category='queen_brood_middle')
-        sources = selected_copy_masks([source], [(22, 'queen_brood_middle')], {})
+        # Brood follows hive: shared across the video in legacy projects, so not copied per frame.
+        with self.assertRaisesRegex(ValueError, 'Queen brood: larvae labels are shared across the video'):
+            selected_copy_masks([source], [(22, 'queen_brood_middle')], {})
+        sources = selected_copy_masks([source], [(22, 'queen_brood_middle')], {'hive_annotation_scope': 'frame'})
         merged, copied, skipped = merge_copied_masks([], sources, (32, 32))
         self.assertEqual(copied, [(22, 'queen_brood_middle')])
         self.assertFalse(skipped)

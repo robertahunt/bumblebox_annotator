@@ -4,7 +4,7 @@ Training progress dialog for YOLO model training
 
 from pathlib import Path
 
-from core.categories import BROOD_MODEL_LABEL
+from core.categories import BROOD_CATEGORIES, BROOD_MODEL_LABEL
 from training.epoch_metrics import APP_CONFIDENCE, recall_at_confidence_key
 from training.image_size import FULL_RESOLUTION, FULL_RESOLUTION_LABEL
 from collections import namedtuple
@@ -664,8 +664,9 @@ class TrainingConfigDialog(QDialog):
             model_type_layout.addRow("Annotation Type:", self.model_type_combo)
             self.brood_review_check = QCheckBox('All visible brood reviewed in train/validation frames')
             self.brood_review_check.setToolTip(
-                'Include only frames reviewed for all eight brood appearance classes, including queen brood. '
-                'Unlabeled visible brood would otherwise become background during training. '
+                f'Include only frames reviewed for all {len(BROOD_CATEGORIES)} brood appearance classes, '
+                'including queen brood. Unlabeled visible brood would otherwise become background during training. '
+                'Not Clear brood is greyed out in the training images, not learned. '
                 'Label visible pixels only, not history-reconstructed or hidden surfaces.')
             self.brood_review_check.hide()
             model_type_layout.addRow(self.brood_review_check)

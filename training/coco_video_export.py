@@ -9,7 +9,7 @@ from pathlib import Path
 from datetime import datetime
 import pickle
 from typing import List, Dict
-from core.categories import CATEGORIES
+from core.categories import CATEGORIES, SHARED_MASK_CATEGORIES
 from core.annotation_scope import frame_categories, read_project_info, merge_annotations
 from core.coco_masks import encode_mask, decode_segmentation
 from core.annotation_policy import category_policies
@@ -159,7 +159,7 @@ def export_coco_per_video(project_path: Path, video_ids: List[str],
                     print(f"Warning: Could not read frame {frame_path}: {e}")
                     continue
         
-        # Load video-level annotations (chamber, hive, and pollen) that apply to all frames
+        # Load video-level annotations (chamber, hive, pollen, shared brood) that apply to all frames
         video_level_annotations = []
         video_annotations_json = video_json_dir / 'video_annotations.json'
         if video_annotations_json.exists():
@@ -177,7 +177,7 @@ def export_coco_per_video(project_path: Path, video_ids: List[str],
                 
                 # Load per-category mask PNGs for video-level annotations
                 category_masks = {}
-                for category in ('chamber', 'hive', 'pollen'):
+                for category in SHARED_MASK_CATEGORIES:
                     cat_png = video_png_dir / f'video_annotations_{category}.png'
                     if cat_png.exists():
                         category_masks[category] = cv2.imread(str(cat_png), cv2.IMREAD_UNCHANGED)
@@ -549,7 +549,7 @@ def export_coco_with_tracking(project_path: Path, video_ids: List[str],
             'height': video_height
         })
         
-        # Load video-level annotations (chamber, hive, and pollen) that apply to all frames
+        # Load video-level annotations (chamber, hive, pollen, shared brood) that apply to all frames
         video_level_annotations = []
         video_annotations_json = video_json_dir / 'video_annotations.json'
         if video_annotations_json.exists():
@@ -567,7 +567,7 @@ def export_coco_with_tracking(project_path: Path, video_ids: List[str],
                 
                 # Load per-category mask PNGs for video-level annotations
                 category_masks = {}
-                for category in ('chamber', 'hive', 'pollen'):
+                for category in SHARED_MASK_CATEGORIES:
                     cat_png = video_png_dir / f'video_annotations_{category}.png'
                     if cat_png.exists():
                         category_masks[category] = cv2.imread(str(cat_png), cv2.IMREAD_UNCHANGED)

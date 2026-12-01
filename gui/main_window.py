@@ -76,7 +76,7 @@ from .workspaces import WorkspaceController
 from core.video_processor import VideoProcessor
 from core.annotation import AnnotationManager
 from core.annotation_snapshot import AnnotationSnapshot, SnapshotSave
-from core.categories import CATEGORIES, DISPLAY_CATEGORIES, BROOD_CATEGORIES, BROOD_SHORT_LABELS, BROOD_MODEL_LABEL, category_label, training_categories
+from core.categories import CATEGORIES, DISPLAY_CATEGORIES, BROOD_ANNOTATION_CATEGORIES, BROOD_SHORT_LABELS, BROOD_MODEL_LABEL, category_label, training_categories
 from gui.category_menu import add_category_menu_actions
 from core.annotation_scope import split_annotations, merge_annotations, frame_categories
 from core.annotation_copy import training_copy_targets, selected_copy_masks, merge_copied_masks
@@ -912,7 +912,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'done_counter_category_labels'):
             for category, label in self.done_counter_category_labels.items():
                 label.setVisible(expanded and (
-                    category not in BROOD_CATEGORIES or counts.get(category, 0) > 0))
+                    category not in BROOD_ANNOTATION_CATEGORIES or counts.get(category, 0) > 0))
                 label.setText(
                     f"{self._category_display_name(category)}: "
                     f"{counts.get(category, 0)} (+{session_counts.get(category, 0)})"
@@ -8868,7 +8868,7 @@ class MainWindow(QMainWindow):
         # per-instance colors; chamber/hive/pollen use fixed category colors.
         self.canvas.ensure_instance_color(new_instance_id, current_category)
 
-        if current_category in BROOD_CATEGORIES:
+        if current_category in BROOD_ANNOTATION_CATEGORIES:
             self.toolbar.brood_visibility_actions[current_category].setChecked(True)
         elif current_category == 'nectar':
             self.toolbar.show_nectar_checkbox.setChecked(True)

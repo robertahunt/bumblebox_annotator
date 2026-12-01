@@ -3,7 +3,7 @@ YOLO training worker for GUI integration
 """
 
 import sys
-from core.categories import training_categories
+from core.categories import UNCLEAR_BROOD, category_label, training_categories
 import numpy as np
 import json
 import shutil
@@ -18,6 +18,20 @@ from core.coco_masks import decode_segmentation
 from .carbon_tracking import CarbonTrainingRun
 from .epoch_metrics import EpochReporter, final_metrics as saved_model_metrics
 from collections import namedtuple
+
+# Neutral grey, the colour Ultralytics pads images with.
+IGNORE_GREY = 114
+
+
+def _grey_out(image_path, region):
+    """Paint a region of a training image copy neutral grey, so it teaches no class there."""
+    import cv2
+    image = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
+    if image is None or image.shape[:2] != region.shape:
+        raise ValueError(f'Cannot grey out {image_path.name}: unreadable or a different size from its labels.')
+    image[region] = IGNORE_GREY
+    if not cv2.imwrite(str(image_path), image, [cv2.IMWRITE_JPEG_QUALITY, 100]):
+        raise ValueError(f'Cannot write {image_path.name}')
 
 # A trained model to continue from: its file, run folder name, training image size and epoch (1-based).
 StartWeights = namedtuple('StartWeights', 'path run image_size epoch')
@@ -160,8 +174,15 @@ class YOLOTrainingWorker(QThread):
         
         # Convert train and val sets (processing multiple JSON files)
         model_type = self.config.get('model_type', 'bee')
+        self.unclear_brood_frames = {'train': [], 'val': []}
         train_count = sum(self._coco_to_yolo(json_file, yolo_dir, 'train', model_type) for json_file in train_jsons)
         val_count = sum(self._coco_to_yolo(json_file, yolo_dir, 'val', model_type) for json_file in val_jsons)
+        unclear = self.unclear_brood_frames
+        if unclear['train'] or unclear['val']:
+            note = (f"Greyed out {category_label(UNCLEAR_BROOD)} in {len(unclear['train'])} training and "
+                    f"{len(unclear['val'])} validation frames: it is not a brood model class.")
+            self.stage_update.emit(note)
+            print(note)
 
         if train_count == 0:
             raise ValueError(
@@ -230,6 +251,18 @@ class YOLOTrainingWorker(QThread):
                 f"{', '.join(missing)!r}. Re-export COCO annotations with Export COCO checked.")
         target_classes = {category_map[name]: index
                           for index, name in enumerate(selected_categories)}
+        # Not Clear brood is not a model class, and it is common. Dropping only its masks would teach
+        # the model that visible brood is background, and leaving out its frames would drop whole
+        # videos once brood is shared across a video. Instead its pixels are painted neutral grey
+        # in the training copy of the image: neither brood nor background is taught there.
+        unclear_id = category_map.get(UNCLEAR_BROOD) if model_type == 'brood' else None
+        unclear_segmentations = {}
+        for ann in coco.get('annotations', []) if unclear_id is not None else ():
+            if ann.get('category_id') == unclear_id and ann.get('segmentation'):
+                unclear_segmentations.setdefault(ann.get('image_id'), []).append(ann['segmentation'])
+        unclear_frames = getattr(self, 'unclear_brood_frames', None)
+        if unclear_frames is None:
+            unclear_frames = self.unclear_brood_frames = {'train': [], 'val': []}
 
         # Create output directories
         images_dir = output_dir / 'images' / split
@@ -286,6 +319,11 @@ class YOLOTrainingWorker(QThread):
             # Only process annotations that have actual segmentation masks (not bbox-only)
             instances = []
             brood_stage_pixels = np.zeros((img_height, img_width), np.uint8) if model_type == 'brood' else None
+            unclear = None
+            if img_id in unclear_segmentations:
+                unclear = np.zeros((img_height, img_width), bool)
+                for segmentation in unclear_segmentations[img_id]:
+                    unclear |= decode_segmentation(segmentation, img_height, img_width) > 0
             
             for ann in annotations:
                 # Filter by category - only include annotations matching the model type
@@ -305,12 +343,19 @@ class YOLOTrainingWorker(QThread):
                             f'Conflicting brood stages overlap in {src_img_path.name}. '
                             'Label only the visible top surface with one brood appearance stage; hive overlap is allowed.')
                     brood_stage_pixels[occupied] = class_id + 1
+                    if unclear is not None and np.any(occupied & unclear):
+                        raise ValueError(
+                            f'{category_label(UNCLEAR_BROOD)} overlaps a brood stage in {src_img_path.name}. '
+                            'Give each visible brood surface one brood label.')
                 instance = mask_record(mask, class_id=class_id)
                 if instance is not None:
                     instances.append(instance)
             
             # Only write label file and include image if there are valid segmentation annotations
             if instances:
+                if unclear is not None and unclear.any():
+                    _grey_out(dst_img_path, unclear)
+                    unclear_frames.setdefault(split, []).append(img_info['file_name'])
                 write_mask_labels(label_file, (img_height, img_width), instances)
                 converted_count += 1
             else:

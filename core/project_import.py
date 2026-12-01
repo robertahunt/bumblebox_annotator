@@ -15,7 +15,7 @@ from core.annotation import AnnotationManager
 from core.annotation_scope import frame_categories, merge_annotations, read_project_info
 from core.annotation_policy import category_policies, policy_text
 from core.import_review import REVIEW_FILE, read_reviews, add_review, review_status
-from core.categories import CATEGORIES, category_label
+from core.categories import CATEGORIES, SHARED_MASK_CATEGORIES, category_label
 from core.contributors import utc_now
 from core.project_manager import ProjectManager
 from core.project_sync import _digest, _read_json, _safe_child, _write_json
@@ -464,7 +464,7 @@ def prepare_import(source, destination, selections, categories, *, split='preser
                     shutil.copy2(existing_json, target)
                 manager.save_video_annotations(plan.staging, video, dest_shared, contributor=None)
                 plan.collect([shared_relative] + [f'annotations/png/{video}/video_annotations_{c}.png'
-                                                  for c in ('chamber', 'hive', 'pollen')])
+                                                  for c in SHARED_MASK_CATEGORIES])
 
             # Also remove superseded legacy frame copies when replacing a shared category.
             cleanup = set()

@@ -14,8 +14,9 @@ the manually reviewed training target. Keep train and validation videos
 separate, particularly when frames are visually very similar.
 
 New projects persist `hive_annotation_scope: frame` in
-`annotations/project.json`. Only bee and hive annotations are frame-local;
-chamber and pollen retain their existing video-wide scope. The explicit
+`annotations/project.json`. Bee, hive, brood and nectar annotations are
+frame-local; chamber and pollen retain their existing video-wide scope. Brood
+follows the hive scope, so it is shared across the video in projects whose hive is. The explicit
 **Shared across video (legacy)** choice preserves the previous behavior.
 Existing projects without this field remain video-wide. Opening a project does
 not migrate, delete, or rewrite its masks. Do not hand-edit this setting as a

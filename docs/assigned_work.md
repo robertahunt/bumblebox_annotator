@@ -68,7 +68,8 @@ Use **Select Visible > Assign Selected Videos...** to assign the
 matching videos. **More filters** includes Has masks, No masks, Some frames lack
 masks, Unknown availability, and the train/validation/test/inference split.
 Bee annotations have no effect when filtering hive work. Brood groups select all
-their stages; individual stages are also available.
+their stages, and the Brood group also covers **Brood: Not Clear**; individual
+stages are also available.
 
 The Show filter offers **All Work**, **Not Started**, **Not Checked**, and
 **Finished** in both Assignments and the annotation sidebar. Not Started means no

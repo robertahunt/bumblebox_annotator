@@ -9,7 +9,7 @@ cohorts. Temporal maps are derived outputs, never manual training annotations.
 Use **New Instance** (toolbar or canvas context menu), then **Brood** or
 **Queen brood**, and choose a stage. The editor switches to Brush and enables
 that category. Adjacent **Brood** and **Queen brood** visibility menus contain
-the five ordinary and five queen category switches. Each menu has an adjacent
+the five ordinary stages plus **Not Clear**, and the five queen stages. Each menu has an adjacent
 group checkbox: checked means all subclasses are enabled, unchecked means none,
 and a partial check means only some are enabled. Changing one menu item updates
 the group checkbox immediately. Clicking an unchecked or partial checkbox enables
@@ -26,6 +26,7 @@ include these new instances.
 | Middle brood: larvae | Larvae | `brood_middle` |
 | Uncertain: larvae to pupae | Late larvae to early pupae | `brood_middle_late` |
 | Late brood: pupae | Pupae | `brood_late` |
+| Brood: Not Clear | Visible brood whose stage cannot be made out (annotation only) | `brood_unclear` |
 | Queen brood: eggs | Visually identified queen brood, egg stage | `queen_brood_early` |
 | Queen brood uncertain: eggs to larvae | Queen brood, late eggs to early larvae | `queen_brood_early_middle` |
 | Queen brood: larvae | Visually identified queen brood, larval stage | `queen_brood_middle` |
@@ -40,24 +41,69 @@ this preserves its ID and pixels rather than adding an overlapping duplicate.
 Earlier frames are not automatically relabeled, and this is not cohort tracking
 or a claim of biologically confirmed caste.
 
-- Paint visible pixels only; exclude bee-covered or otherwise hidden surfaces.
+### Not Clear brood
+
+Choose **Brood > Brood: Not Clear** for visible brood whose stage you cannot make
+out, rather than guessing a stage. It is different from the two **Uncertain**
+labels, which say the brood is between two named stages, and from the
+**unresolved stage** in batch brood maps, which the history computes and no one
+annotates. Not Clear does not say whether the brood is queen brood.
+
+Not Clear is an annotation label only. It is saved, counted, reviewed and
+exported to COCO as its own category (`brood_unclear`, COCO id 16, appended
+after every existing category), and it belongs to the assigned **Brood (all
+stages)** task. The brood model never learns it: see Training below. Where brood
+is shared across the video (below), Not Clear means the stage cannot be told in
+any frame of that video.
+
+### Brood follows the hive scope
+
+Brood is stored the same way as hive, since brood does not change within a video:
+
+- **Shared across video** (projects whose hive is shared, including older
+  projects without a hive scope setting): each brood label is saved once for
+  the whole video and shown on every frame, like the hive mask. Label each
+  brood cell once, using clear views from the video. Under the usual **Full
+  object extent** meaning, a cell a bee covers in some frames is still brood.
+- **Per frame** (projects created with **Per frame (visible nest)**): brood is
+  labelled on each frame, visible pixels only; exclude bee-covered or otherwise
+  hidden surfaces. After copying a mask to another training frame, review that
+  frame and remove pixels that are now hidden. Copying is not temporal
+  reconstruction.
+
+Brood labels saved per frame by an earlier version, in a project where brood is
+now shared, keep showing on their frame. The next save of that frame stores them
+once for the video, and from then on every frame of the video shows them. Brood
+scope cannot be switched separately from hive in **Annotation Policy**; a policy
+saved while brood was always per frame keeps its confirmed meaning. Every
+computer that edits the project must run this version before anyone saves
+shared brood: an older version re-saving a video's shared masks would drop it.
+
 - Hive and brood masks can overlap independently, with different instance IDs.
-- One visible surface should have one brood stage. Training rejects overlapping
-  different brood-stage labels, including queen versus ordinary brood, but
-  permits overlap with hive annotations.
-- Brood is always frame-specific, including legacy video-wide-hive projects.
-  Existing category IDs are unchanged; the new categories are appended.
-- After copying a mask to another training frame, review that frame and remove
-  pixels that are now hidden. Copying is not temporal reconstruction.
+- One brood surface should have one brood label. Training rejects overlapping
+  different brood labels, including queen versus ordinary brood and Not Clear
+  versus a stage, but permits overlap with hive annotations.
+- Existing category IDs are unchanged; the new categories are appended.
 
 ## Training
 
 1. Select training and validation frames, preferably from independent videos.
-2. Review **all visible brood stages, including queen brood**, in each selected frame. Exclude unfinished
-   frames; unlabeled visible brood otherwise becomes training background.
+2. Review **all brood stages, including queen brood**, in each selected frame,
+   or once per training video where brood is shared across the video. Exclude
+   unfinished frames or videos; unlabeled brood otherwise becomes training
+   background. Shared brood goes into every exported frame of its video,
+   unchanged, like a shared hive mask.
 3. Open **Train YOLO Model**, select **Brood (10 appearance classes)**, confirm the
    review checkbox, and leave **Export COCO Annotations** enabled.
 4. Train a separate brood checkpoint alongside the existing independent models.
+
+**Not Clear** brood is painted neutral grey in the training copy of each frame
+(the project's own frames are not changed), so the model is taught neither brood
+nor background there and the rest of the frame still trains. Dropping only
+those masks would teach the model that brood is background, and leaving out
+frames that contain Not Clear would drop whole videos where brood is shared. The
+training log reports how many frames were greyed out. Not Clear does not change
+the model's classes.
 
 The ten-class model numbers its classes in the order the stages were added, not
 in table order: the five ordinary stages at 0..4, queen larvae, larvae-to-pupae
@@ -70,7 +116,8 @@ ten-class run; train it from the standard starting weights instead. Source JSON,
 and raster training labels preserve holes and disconnected visible pieces.
 Images without any brood segmentation are currently skipped, consistent with
 existing segmentation training. The review checkbox is an attestation, not an
-automated completeness check or per-pixel ignore system. Include examples of
+automated completeness check; greying out Not Clear brood is the only per-pixel
+ignore. Include examples of
 every stage in train and validation before interpreting per-class scores.
 
 ## Batch Inference
@@ -109,7 +156,8 @@ Grid cells are not original-image pixels or square millimeters.
   than the time window cease to count as known even with residual weight.
 - Known cells with brood probability at least 0.5 are brood. Assigning a stage
   needs conditional support of at least 0.6; otherwise it is **stage unresolved**.
-  This algorithmic uncertainty is distinct from the three transitional labels.
+  This algorithmic uncertainty is distinct from the transitional labels and from
+  the **Not Clear** annotation label, which batch maps never produce.
 - Bee-covered pixels do not add absence evidence. A successful empty prediction
   does add negative evidence in unoccluded pixels; missing inference does not.
   Contradictory overlapping stage predictions withhold evidence at those pixels.
@@ -162,7 +210,9 @@ Archives avoid thousands of loose files but may still be large for long videos.
 
 Synthetic tests cover editing/visibility, source round-trips, overlapping hive
 masks, ten-class training/checkpoint reload, legacy model compatibility,
-queen/ordinary category changes, occlusion, stage changes, expiry,
+queen/ordinary category changes, Not Clear labels (save/reload, COCO export,
+greyed out in training), brood shared across the video (storage, carry-over of
+per-frame labels, export, policy, assigned work, overview), occlusion, stage changes, expiry,
 ordering, and map/preview export. No real brood checkpoint or biological ground
 truth has been evaluated. The bee/pollen validation GUI has not gained a brood
 dashboard. Dated cohorts, chronological-age prediction, and stacked-generation

@@ -13,7 +13,7 @@ from functools import wraps
 from threading import RLock
 from copy import deepcopy
 from core.coco_masks import encode_mask, decode_segmentation
-from core.categories import CATEGORIES
+from core.categories import CATEGORIES, SHARED_MASK_CATEGORIES
 from core.contributors import AnnotationAttributor
 from core.annotation_policy import default_policy, category_policies
 
@@ -1167,13 +1167,14 @@ class AnnotationManager:
     @serialized_save
     def save_video_annotations(self, project_path, video_id, annotations,
                                contributor=_ACTIVE_CONTRIBUTOR):
-        """Save video-level annotations (chamber, hive, and pollen) shared across all frames.
+        """Save video-level annotations (chamber, hive, pollen and, where shared, brood).
 
-        Chamber, hive, and pollen are stored in **separate** PNG files so their pixels can
+        Each category in SHARED_MASK_CATEGORIES is stored in its own PNG so their pixels can
         overlap without one overwriting the other:
             video_annotations_chamber.png  — chamber instance IDs
             video_annotations_hive.png     — hive instance IDs
             video_annotations_pollen.png   — pollen instance IDs
+            video_annotations_<brood label>.png — instance IDs for each brood label
             video_annotations.json         — metadata for all instances
 
         Args:
@@ -1211,7 +1212,7 @@ class AnnotationManager:
                                   if ann.get('bbox_only', False) or 'mask' not in ann]
 
         # Write one PNG per category so they never stomp each other's pixels
-        for category in ('chamber', 'hive', 'pollen'):
+        for category in SHARED_MASK_CATEGORIES:
             cat_anns = [ann for ann in mask_annotations
                         if ann.get('category', 'chamber') == category]
             png_file = png_dir / f'video_annotations_{category}.png'
@@ -1332,10 +1333,10 @@ class AnnotationManager:
             return {}
 
     def load_video_annotations(self, project_path, video_id):
-        """Load video-level annotations (chamber, hive, and pollen) shared across all frames.
+        """Load video-level annotations (chamber, hive, pollen and shared brood) for all frames.
 
-        Loads per-category PNGs (video_annotations_chamber.png /
-        video_annotations_hive.png / video_annotations_pollen.png).  Falls back to the legacy single
+        Loads per-category PNGs (video_annotations_<category>.png for each category in
+        SHARED_MASK_CATEGORIES).  Falls back to the legacy single
         video_annotations.png if per-category files are absent.
 
         Args:
@@ -1376,7 +1377,7 @@ class AnnotationManager:
 
         # Load per-category mask PNGs
         category_masks = {}
-        for category in ('chamber', 'hive', 'pollen'):
+        for category in SHARED_MASK_CATEGORIES:
             cat_png = png_dir / f'video_annotations_{category}.png'
             if cat_png.exists():
                 category_masks[category] = cv2.imread(str(cat_png), cv2.IMREAD_UNCHANGED)

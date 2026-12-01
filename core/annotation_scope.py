@@ -1,8 +1,12 @@
-"""Project-level annotation scope, with legacy video-wide hive compatibility."""
+"""Project-level annotation scope, with legacy video-wide hive compatibility.
+
+Brood follows hive: per frame in "Per frame (visible nest)" projects, and shared across the
+video, like hive, in projects whose hive is shared, since brood does not change within a video.
+"""
 
 import json
 from pathlib import Path
-from core.categories import BROOD_CATEGORIES
+from core.categories import BROOD_ANNOTATION_CATEGORIES
 
 
 def frame_categories(project_info):
@@ -10,7 +14,9 @@ def frame_categories(project_info):
     scope = info.get('hive_annotation_scope', 'video')
     if scope not in ('frame', 'video'):
         raise ValueError(f"Unknown hive_annotation_scope: {scope!r}")
-    return ({'bee', 'hive'} if scope == 'frame' else {'bee'}) | {'nectar'} | set(BROOD_CATEGORIES)
+    if scope == 'frame':
+        return {'bee', 'hive', 'nectar'} | set(BROOD_ANNOTATION_CATEGORIES)
+    return {'bee', 'nectar'}
 
 
 def read_project_info(project_path):

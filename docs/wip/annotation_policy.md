@@ -22,14 +22,17 @@ An active-category summary appears
 above the image. Import warnings and the **Imported Frame Review...** queue are
 described in [the import workflow](../project_import.md).
 
-The policy table groups all brood and queen brood stages under one **Brood**
-row. Choosing a label meaning applies it to every stage; segmentation categories
+The policy table groups all brood and queen brood stages, and **Not Clear**
+brood, under one **Brood** row. Choosing a label meaning applies it to every
+stage, and a brood label added later takes the meaning the saved stages share;
+segmentation categories
 and stored category IDs remain separate. Projects with different stage meanings
 show **Mixed (keep existing)** and retain them until a common meaning is chosen.
 
 Every **Saved scope** cell has a dropdown. Unsupported alternatives display a
-"not implemented yet" popup and restore the existing value: shared-video bee,
-brood (including queen brood) and nectar, or frame-specific chamber and pollen.
+"not implemented yet" popup and restore the existing value: shared-video bee
+and nectar, or frame-specific chamber and pollen. Brood explains that it follows
+the hive scope; in the new-project dialog it changes along with hive.
 For existing projects, hive scope changes instead explain the supported
 **File > Import From Project...** conversion workflow and restore the saved
 value. None of these popups converts masks or saves a different scope.
@@ -42,7 +45,7 @@ and the **Nest / hive labels** control stay synchronized.
 | --- | --- | --- |
 | Bee | Frame-specific | Identity tracking, not a reconstructed stationary surface map |
 | Hive / nest | Frame-specific or shared across video, selected per project | Optional history-informed map; updated-map overlap scoring and matching visualization |
-| Brood and queen brood | Frame-specific only | Experimental history-informed stage maps and bee-overlap outputs |
+| Brood and queen brood (and Not Clear) | Follows hive: shared across video where hive is, frame-specific in Per frame (visible nest) projects | Experimental history-informed stage maps and bee-overlap outputs |
 | Nectar source | Frame-specific only | Not implemented; annotation, training, and current-frame inference work |
 | Pollen | Shared across video | No history-informed reconstruction; batch predictions and summaries are separate outputs |
 | Chamber | Shared across video | Provides alignment coordinates for hive/brood history; not its own reconstructed surface map |

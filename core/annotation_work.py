@@ -11,7 +11,8 @@ import numpy as np
 from pycocotools import mask as coco_mask
 
 from core.annotation_policy import category_policies
-from core.categories import CATEGORIES, STANDARD_BROOD_CATEGORIES, QUEEN_BROOD_CATEGORIES, category_label
+from core.categories import (CATEGORIES, BROOD_GROUP_CATEGORIES, QUEEN_BROOD_CATEGORIES, SHARED_MASK_CATEGORIES,
+                             category_label)
 from core.contributors import utc_now
 
 
@@ -21,7 +22,7 @@ VERSION = 1
 # completed together or separately.
 KEYPOINTS = 'keypoints'
 TASKS = {c: (c,) for c in CATEGORIES}
-TASKS.update(brood=STANDARD_BROOD_CATEGORIES, queen_brood=QUEEN_BROOD_CATEGORIES)
+TASKS.update(brood=BROOD_GROUP_CATEGORIES, queen_brood=QUEEN_BROOD_CATEGORIES)
 TASKS['bee_hive'] = ('bee', 'hive')
 TASKS.update(keypoints=(KEYPOINTS,), bee_keypoints=('bee', KEYPOINTS),
              bee_hive_keypoints=('bee', 'hive', KEYPOINTS))
@@ -145,7 +146,7 @@ def _mask_evidence(source, name, category, *, shared=False):
         else:
             if shared and png + '_' + category + '.png' in source.files:
                 png += '_' + category
-            elif shared and any(png + '_' + c + '.png' in source.files for c in ('chamber', 'hive', 'pollen')):
+            elif shared and any(png + '_' + c + '.png' in source.files for c in SHARED_MASK_CATEGORIES):
                 raise ValueError('Category mask raster unavailable: ' + category)
             pixels = source.mask(png + '.png')
             binary = pixels == identity

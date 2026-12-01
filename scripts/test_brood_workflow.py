@@ -28,7 +28,8 @@ from core.annotation_scope import split_annotations
 from core.brood_inference import BroodVideoWriter, brood_evidence, brood_model_classes, paint_brood_overlay
 from core.categories import (BROOD_CATEGORIES, STANDARD_BROOD_CATEGORIES, QUEEN_BROOD_CATEGORIES,
                              CATEGORIES, CATEGORY_COLORS, BROOD_MODEL_LABEL, BROOD_MAP_LABELS,
-                             BROOD_UNRESOLVED_LABEL, LEGACY_BROOD_MODEL_CATEGORIES, training_categories)
+                             BROOD_UNRESOLVED_LABEL, LEGACY_BROOD_MODEL_CATEGORIES, training_categories,
+                             BROOD_ANNOTATION_CATEGORIES, UNCLEAR_BROOD, category_label)
 from core.coco_masks import decode_segmentation
 from core.instance_tracker import Detection
 from core.project_manager import ProjectManager
@@ -51,6 +52,12 @@ def stage_masks():
     return masks
 
 
+def unclear_mask():
+    mask = np.zeros((64, 64), np.uint8)
+    mask[58:62, 2:12] = 1
+    return mask
+
+
 class BroodAnnotationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -70,16 +77,18 @@ class BroodAnnotationTests(unittest.TestCase):
         self.assertEqual(CATEGORIES[4:9], STANDARD_BROOD_CATEGORIES)
         # Queen brood stages keep the IDs they had; eggs and eggs-to-larvae come after nectar.
         self.assertEqual(CATEGORIES[9:], ('queen_brood_middle', 'queen_brood_middle_late', 'queen_brood_late',
-                                          'nectar', 'queen_brood_early', 'queen_brood_early_middle'))
+                                          'nectar', 'queen_brood_early', 'queen_brood_early_middle',
+                                          'brood_unclear'))
         self.assertEqual(QUEEN_BROOD_CATEGORIES, ('queen_brood_early', 'queen_brood_early_middle',
                                                   'queen_brood_middle', 'queen_brood_middle_late',
                                                   'queen_brood_late'))
-        self.assertEqual(BROOD_CATEGORIES, CATEGORIES[4:12] + CATEGORIES[13:])
+        self.assertEqual(BROOD_CATEGORIES, CATEGORIES[4:12] + CATEGORIES[13:15])
         self.assertEqual(training_categories('brood'), BROOD_CATEGORIES)
-        for scope in ('frame', 'video'):
-            frame, shared = split_annotations(self.annotations(), {'hive_annotation_scope': scope})
-            self.assertEqual(len(frame), 10)
-            self.assertFalse(shared)
+        # Brood follows hive: per frame here, shared across the video where hive is.
+        frame, shared = split_annotations(self.annotations(), {'hive_annotation_scope': 'frame'})
+        self.assertEqual((len(frame), shared), (10, []))
+        frame, shared = split_annotations(self.annotations(), {'hive_annotation_scope': 'video'})
+        self.assertEqual((frame, len(shared)), ([], 10))
 
     def test_canvas_overlap_color_visibility_and_roundtrip(self):
         canvas = ImageCanvas()
@@ -129,7 +138,8 @@ class BroodAnnotationTests(unittest.TestCase):
         path.write_text(json.dumps(info))
         manager = AnnotationManager()
         manager.load_project(self.root)
-        self.assertEqual(manager.class_names, old_classes + ['queen_brood_early', 'queen_brood_early_middle'])
+        self.assertEqual(manager.class_names, old_classes + ['queen_brood_early', 'queen_brood_early_middle',
+                                                             'brood_unclear'])
 
     def test_canvas_category_menu_reclassifies_brood_as_queen_without_copying(self):
         canvas = ImageCanvas()
@@ -166,9 +176,9 @@ class BroodAnnotationTests(unittest.TestCase):
     def test_toolbar_and_training_selection(self):
         toolbar = AnnotationToolbar()
         self.addCleanup(toolbar.close)
-        self.assertEqual(set(toolbar.brood_visibility_actions), set(BROOD_CATEGORIES))
+        self.assertEqual(set(toolbar.brood_visibility_actions), set(BROOD_ANNOTATION_CATEGORIES))
         self.assertEqual([a.data() for a in toolbar.brood_visibility_button.menu().actions()],
-                         list(STANDARD_BROOD_CATEGORIES))
+                         [*STANDARD_BROOD_CATEGORIES, UNCLEAR_BROOD])
         self.assertEqual([a.data() for a in toolbar.queen_brood_visibility_button.menu().actions()],
                          list(QUEEN_BROOD_CATEGORIES))
         menus = [a.text() for a in toolbar.new_instance_menu.actions() if a.menu()]
@@ -200,7 +210,7 @@ class BroodAnnotationTests(unittest.TestCase):
             window = MainWindow()
         try:
             window.canvas.load_image(np.zeros((64, 64, 3), np.uint8))
-            for category in BROOD_CATEGORIES:
+            for category in BROOD_ANNOTATION_CATEGORIES:
                 window.new_instance(category)
                 self.assertEqual(window.canvas.current_annotation_type, category)
                 self.assertTrue(window.toolbar.brood_visibility_actions[category].isChecked())
@@ -217,7 +227,8 @@ class BroodAnnotationTests(unittest.TestCase):
                 window.close()
             self.app.processEvents()
 
-    def prepare_dataset(self):
+    def prepare_dataset(self, unclear_frames=()):
+        """Two selected frames with every brood stage; unclear_frames also get Not Clear brood."""
         ProjectManager().create_project(self.root, 'brood test')
         manager = AnnotationManager()
         manager.load_project(self.root)
@@ -226,7 +237,9 @@ class BroodAnnotationTests(unittest.TestCase):
         (frames / 'video_metadata.json').write_text(json.dumps({'selected_frames': [0, 1]}))
         for index in range(2):
             cv2.imwrite(str(frames / f'frame_{index:06d}.jpg'), np.full((64, 64, 3), 100, np.uint8))
-            manager.save_frame_annotations(self.root, 'video', index, self.annotations())
+            unclear = ([dict(mask_id=20, category=UNCLEAR_BROOD, mask=unclear_mask() * 255)]
+                       if index in unclear_frames else [])
+            manager.save_frame_annotations(self.root, 'video', index, self.annotations() + unclear)
         paths = export_coco_per_video(self.root, ['video'], 'train')
         export_coco_per_video(self.root, ['video'], 'val')
         return paths[0]
@@ -235,8 +248,7 @@ class BroodAnnotationTests(unittest.TestCase):
         path = self.prepare_dataset()
         data = json.loads(path.read_text())
         self.assertEqual([c['name'] for c in data['categories']], list(CATEGORIES))
-        self.assertEqual([c['id'] for c in data['categories'] if c['name'] == 'queen_brood_early_middle'],
-                         [len(CATEGORIES)])
+        self.assertEqual([c['id'] for c in data['categories'] if c['name'] == 'queen_brood_early_middle'], [15])
         worker = YOLOTrainingWorker(self.root, {'model_type': 'brood', 'brood_reviewed': True})
         _, dataset_path = worker._prepare_yolo_dataset()
         config = yaml.safe_load(dataset_path.read_text())
@@ -285,6 +297,114 @@ class BroodAnnotationTests(unittest.TestCase):
                         plots=False, project=str(self.root / 'runs'), name='brood', **raster_training_options())
         reloaded = YOLO(str(model.trainer.best))
         self.assertEqual(brood_model_classes(reloaded), {i: i + 1 for i in range(10)})
+
+    def test_not_clear_is_a_brood_label_outside_the_model(self):
+        from core.annotation_scope import frame_categories
+        from core.annotation_work import task_categories
+        from gui.category_menu import add_category_menu_actions
+        # Appended after every existing category, so no saved or COCO category ID moves.
+        self.assertEqual(CATEGORIES[-1], UNCLEAR_BROOD)
+        self.assertEqual(CATEGORIES.index(UNCLEAR_BROOD), 15)
+        self.assertEqual(category_label(UNCLEAR_BROOD), 'Brood: Not Clear')
+        # Never a brood model class, so model class indices and brood map values are unchanged.
+        self.assertNotIn(UNCLEAR_BROOD, BROOD_CATEGORIES)
+        self.assertEqual(training_categories('brood'), BROOD_CATEGORIES)
+        self.assertNotIn(UNCLEAR_BROOD, BROOD_MAP_LABELS)
+        self.assertEqual(BROOD_MODEL_LABEL, f'Brood ({len(BROOD_CATEGORIES)} appearance classes)')
+        # Stored like every brood stage (per frame here, shared where hive is), and part of the
+        # assigned Brood task.
+        self.assertIn(UNCLEAR_BROOD, frame_categories({'hive_annotation_scope': 'frame'}))
+        self.assertNotIn(UNCLEAR_BROOD, frame_categories({'hive_annotation_scope': 'video'}))
+        self.assertIn(UNCLEAR_BROOD, task_categories('brood'))
+        self.assertNotIn(UNCLEAR_BROOD, task_categories('queen_brood'))
+        # Last in the Brood menu used by New Instance and Change Category.
+        menu = QMenu()
+        actions = add_category_menu_actions(menu, 'brood_late')
+        brood = next(a.menu() for a in menu.actions() if a.text() == 'Brood')
+        self.assertIs(brood.actions()[-1], actions[UNCLEAR_BROOD])
+        self.assertEqual(actions[UNCLEAR_BROOD].text(), 'Brood: Not Clear')
+        self.assertTrue(actions[UNCLEAR_BROOD].isEnabled())
+        self.assertIn('Annotation only', actions[UNCLEAR_BROOD].toolTip())
+        toolbar = AnnotationToolbar()
+        self.addCleanup(toolbar.close)
+        created = []
+        toolbar.new_instance_requested.connect(created.append)
+        toolbar.new_instance_actions[UNCLEAR_BROOD].trigger()
+        self.assertEqual(created, [UNCLEAR_BROOD])
+
+    def test_not_clear_saves_reloads_and_changes_category(self):
+        ProjectManager().create_project(self.root, 'not clear')
+        manager = AnnotationManager()
+        manager.load_project(self.root)
+        canvas = ImageCanvas()
+        self.addCleanup(canvas.close)
+        canvas.load_image(np.zeros((64, 64, 3), np.uint8))
+        unclear = dict(mask_id=20, category=UNCLEAR_BROOD, mask=unclear_mask() * 255)
+        canvas.set_annotations(self.annotations() + [unclear])
+        canvas.set_annotation_type_visibility(UNCLEAR_BROOD, True)
+        self.assertTrue(canvas.is_annotation_instance_visible(20, UNCLEAR_BROOD))
+        self.assertEqual(canvas.color_for_category(UNCLEAR_BROOD, 20), CATEGORY_COLORS[UNCLEAR_BROOD])
+        manager.save_frame_annotations(self.root, 'video', 0, canvas.get_annotations())
+        loaded = manager.load_frame_annotations(self.root, 'video', 0)
+        reloaded = [a for a in loaded if a['category'] == UNCLEAR_BROOD]
+        self.assertEqual(len(reloaded), 1)
+        np.testing.assert_array_equal(reloaded[0]['mask'] > 0, unclear_mask() > 0)
+        self.assertEqual(len(loaded), len(BROOD_CATEGORIES) + 1)
+        # Reopened on a fresh canvas, it can be reclassified both ways without copying.
+        canvas = ImageCanvas()
+        self.addCleanup(canvas.close)
+        canvas.load_image(np.zeros((64, 64, 3), np.uint8))
+        canvas.set_annotations(loaded)
+        instance = reloaded[0]['mask_id']
+        self.assertTrue(np.any(canvas.brood_unclear_mask == instance))
+        canvas.change_instance_category(instance, 'brood_middle', old_category=UNCLEAR_BROOD)
+        self.assertFalse(np.any(canvas.brood_unclear_mask == instance))
+        self.assertEqual(int((canvas.brood_middle_mask == instance).sum()), int(unclear_mask().sum()))
+        canvas.change_instance_category(3, UNCLEAR_BROOD, old_category='brood_early_middle')
+        self.assertTrue(np.any(canvas.brood_unclear_mask == 3))
+        self.assertFalse(np.any(canvas.brood_early_middle_mask == 3))
+
+    def test_not_clear_is_exported_and_greyed_out_in_brood_training(self):
+        from training.yolo_trainer import IGNORE_GREY
+        path = self.prepare_dataset(unclear_frames=(1,))
+        data = json.loads(path.read_text())
+        self.assertEqual([c['id'] for c in data['categories'] if c['name'] == UNCLEAR_BROOD], [16])
+        exported = [a for a in data['annotations'] if a['category_id'] == 16]
+        self.assertEqual(len(exported), 1)
+        np.testing.assert_array_equal(decode_segmentation(exported[0]['segmentation'], 64, 64), unclear_mask())
+        worker = YOLOTrainingWorker(self.root, {'model_type': 'brood', 'brood_reviewed': True})
+        notes = []
+        worker.stage_update.connect(notes.append)
+        _, dataset_path = worker._prepare_yolo_dataset()
+        config = yaml.safe_load(dataset_path.read_text())
+        self.assertEqual(config['names'], dict(enumerate(BROOD_CATEGORIES)))
+        unclear = unclear_mask() > 0
+        for split in ('train', 'val'):
+            labels = sorted(p.name for p in (self.root / 'yolo_format/labels' / split).glob('*.json'))
+            self.assertEqual(labels, ['video_frame_000000.json', 'video_frame_000001.json'])
+            self.assertEqual(len(worker.unclear_brood_frames[split]), 1)
+            for name in labels:
+                record = json.loads((self.root / 'yolo_format/labels' / split / name).read_text())
+                self.assertEqual([i['cls'] for i in record['instances']], list(range(len(BROOD_CATEGORIES))))
+            images = self.root / 'yolo_format/images' / split
+            greyed = cv2.imread(str(images / 'video_frame_000001.jpg'))
+            untouched = cv2.imread(str(images / 'video_frame_000000.jpg'))
+            self.assertLessEqual(abs(float(np.median(greyed[unclear])) - IGNORE_GREY), 2)
+            self.assertLessEqual(abs(float(np.median(untouched[unclear])) - 100), 1)
+        self.assertTrue(any('Greyed out Brood: Not Clear in 1 training and 1 validation frames' in note
+                            for note in notes))
+
+    def test_not_clear_overlapping_a_brood_stage_is_rejected(self):
+        path = self.prepare_dataset(unclear_frames=(1,))
+        data = json.loads(path.read_text())
+        unclear = next(a for a in data['annotations'] if a['category_id'] == 16)
+        staged = next(a for a in data['annotations'] if a['image_id'] == unclear['image_id']
+                      and a['category_id'] != 16)
+        unclear['segmentation'] = staged['segmentation']
+        path.write_text(json.dumps(data))
+        worker = YOLOTrainingWorker(self.root, {})
+        with self.assertRaisesRegex(ValueError, 'Brood: Not Clear overlaps a brood stage'):
+            worker._coco_to_yolo(path, self.root / 'converted', 'train', 'brood')
 
 
 class BroodHistoryTests(unittest.TestCase):

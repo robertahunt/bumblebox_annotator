@@ -13,16 +13,25 @@ _ADDED_QUEEN_BROOD = ('queen_brood_early', 'queen_brood_early_middle')
 BROOD_CATEGORIES = STANDARD_BROOD_CATEGORIES + _FIRST_QUEEN_BROOD + _ADDED_QUEEN_BROOD
 # Earlier brood checkpoints: eight classes (queen brood from larvae on) and five (no queen brood).
 LEGACY_BROOD_MODEL_CATEGORIES = (STANDARD_BROOD_CATEGORIES + _FIRST_QUEEN_BROOD, STANDARD_BROOD_CATEGORIES)
+# "Not Clear": brood whose stage the annotator cannot make out. An annotation label only, never a
+# brood model class: training_categories('brood') leaves it out, and brood training paints its pixels
+# neutral grey in the training images, so they are taught neither as brood nor as background.
+UNCLEAR_BROOD = 'brood_unclear'
+# Every brood label an annotator can choose: the model's stages plus Not Clear.
+BROOD_ANNOTATION_CATEGORIES = BROOD_CATEGORIES + (UNCLEAR_BROOD,)
+# The Brood menu, toolbar group and assigned Brood task: ordinary stages, then Not Clear.
+BROOD_GROUP_CATEGORIES = STANDARD_BROOD_CATEGORIES + (UNCLEAR_BROOD,)
 # Append new categories so existing project/COCO category IDs remain stable.
-CATEGORIES = BASE_CATEGORIES + STANDARD_BROOD_CATEGORIES + _FIRST_QUEEN_BROOD + ('nectar',) + _ADDED_QUEEN_BROOD
+CATEGORIES = (BASE_CATEGORIES + STANDARD_BROOD_CATEGORIES + _FIRST_QUEEN_BROOD + ('nectar',) + _ADDED_QUEEN_BROOD
+              + (UNCLEAR_BROOD,))
 # The same categories in the order people read them.
-DISPLAY_CATEGORIES = BASE_CATEGORIES + STANDARD_BROOD_CATEGORIES + QUEEN_BROOD_CATEGORIES + ('nectar',)
+DISPLAY_CATEGORIES = BASE_CATEGORIES + BROOD_GROUP_CATEGORIES + QUEEN_BROOD_CATEGORIES + ('nectar',)
 BROOD_MODEL_LABEL = f'Brood ({len(BROOD_CATEGORIES)} appearance classes)'
-CATEGORY_MENU_GROUPS = ((None, BASE_CATEGORIES + ('nectar',)), ('Brood', STANDARD_BROOD_CATEGORIES),
+CATEGORY_MENU_GROUPS = ((None, BASE_CATEGORIES + ('nectar',)), ('Brood', BROOD_GROUP_CATEGORIES),
                         ('Queen brood', QUEEN_BROOD_CATEGORIES))
 BROOD_SHORT_LABELS = {
     'brood_early': 'Early', 'brood_early_middle': 'Early/Mid', 'brood_middle': 'Middle',
-    'brood_middle_late': 'Mid/Late', 'brood_late': 'Late',
+    'brood_middle_late': 'Mid/Late', 'brood_late': 'Late', 'brood_unclear': 'Not Clear',
     'queen_brood_early': 'Queen Early', 'queen_brood_early_middle': 'Queen Early/Mid',
     'queen_brood_middle': 'Queen Mid', 'queen_brood_middle_late': 'Queen Mid/Late',
     'queen_brood_late': 'Queen Late',
@@ -34,6 +43,7 @@ CATEGORY_LABELS = {
     'brood_middle': 'Middle brood: larvae',
     'brood_middle_late': 'Uncertain: larvae to pupae',
     'brood_late': 'Late brood: pupae',
+    'brood_unclear': 'Brood: Not Clear',
     'queen_brood_early': 'Queen brood: eggs',
     'queen_brood_early_middle': 'Queen brood uncertain: eggs to larvae',
     'queen_brood_middle': 'Queen brood: larvae',
@@ -47,6 +57,8 @@ BROOD_DESCRIPTIONS = {
     'brood_middle': 'Larvae',
     'brood_middle_late': 'Late-stage larvae to early-stage pupae',
     'brood_late': 'Pupae',
+    'brood_unclear': 'Brood whose stage cannot be made out. Annotation only: '
+                     'brood model training greys it out instead of learning it.',
     'queen_brood_early': 'Visually identified queen brood: eggs',
     'queen_brood_early_middle': 'Visually identified queen brood: late-stage eggs to early-stage larvae',
     'queen_brood_middle': 'Visually identified queen brood: larvae',
@@ -58,6 +70,7 @@ CATEGORY_COLORS = {
     'brood_early': (80, 205, 235), 'brood_early_middle': (90, 170, 125),
     'brood_middle': (65, 190, 80), 'brood_middle_late': (195, 130, 190),
     'brood_late': (210, 85, 165),
+    'brood_unclear': (175, 175, 175),
     'queen_brood_early': (165, 185, 255),
     'queen_brood_early_middle': (25, 60, 160),
     'queen_brood_middle': (35, 120, 245),
@@ -65,8 +78,12 @@ CATEGORY_COLORS = {
     'queen_brood_late': (245, 80, 100),
     'nectar': (0, 180, 160),
 }
+# Categories a video can store once for all its frames, one mask PNG each
+# (video_annotations_<category>.png). Hive and brood are shared only in projects whose hive is
+# shared; core.annotation_scope.frame_categories decides per project.
+SHARED_MASK_CATEGORIES = ('chamber', 'hive', 'pollen') + BROOD_ANNOTATION_CATEGORIES
 # Preserve the old compositing order. The combined image is only a display view.
-MASK_CATEGORIES = ('bee', 'chamber', 'hive', 'pollen', 'nectar') + BROOD_CATEGORIES
+MASK_CATEGORIES = ('bee', 'chamber', 'hive', 'pollen', 'nectar') + BROOD_ANNOTATION_CATEGORIES
 MASK_ATTRIBUTES = tuple((category, f'{category}_mask') for category in MASK_CATEGORIES)
 
 # Keep existing saved-map values, including unresolved=7, unchanged.
@@ -78,8 +95,9 @@ BROOD_MAP_LABELS = {
 }
 
 assert set(CATEGORIES) == set(DISPLAY_CATEGORIES) == set(CATEGORY_LABELS)
-assert set(BROOD_CATEGORIES) == set(QUEEN_BROOD_CATEGORIES + STANDARD_BROOD_CATEGORIES) \
-    == set(BROOD_SHORT_LABELS) == set(BROOD_DESCRIPTIONS) == set(BROOD_MAP_LABELS)
+assert set(BROOD_CATEGORIES) == set(QUEEN_BROOD_CATEGORIES + STANDARD_BROOD_CATEGORIES) == set(BROOD_MAP_LABELS)
+assert set(BROOD_ANNOTATION_CATEGORIES) == set(BROOD_GROUP_CATEGORIES + QUEEN_BROOD_CATEGORIES) \
+    == set(BROOD_SHORT_LABELS) == set(BROOD_DESCRIPTIONS)
 
 
 def category_label(category):

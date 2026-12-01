@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Set, Tuple
 
 from core.annotation_scope import frame_categories, read_project_info
-from core.categories import DISPLAY_CATEGORIES, category_label
+from core.categories import BROOD_ANNOTATION_CATEGORIES, DISPLAY_CATEGORIES, SHARED_MASK_CATEGORIES, category_label
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -267,6 +267,16 @@ class ProjectOverviewDialog(QDialog):
             ),
         ])
 
+        # Brood is shared across the video in projects whose hive is shared.
+        shared_brood = [c for c in DISPLAY_CATEGORIES if c in BROOD_ANNOTATION_CATEGORIES
+                        and c not in frame_categories(read_project_info(self.project_path))]
+        for split, title in (('train', 'Training'), ('val', 'Validation')):
+            if shared_brood:
+                self._add_section(f'{title} Shared Brood', [
+                    (category_label(category), self._format_video_level_counts(stats['video_level'][split][category]),
+                     'Brood labels saved once for the whole video and shared across its frames.')
+                    for category in shared_brood
+                ])
         for split, title in (('train', 'Training'), ('val', 'Validation')):
             self._add_section(f'{title} Frame-Specific Objects', [
                 (category_label(category), self._format_video_level_counts(counts),
@@ -683,7 +693,7 @@ class ProjectOverviewDialog(QDialog):
         return {"bboxes": bboxes, "segmentations": segmentations}
 
     def _video_level_annotation_counts(self, video_ids: Iterable[str]) -> Dict:
-        categories = ("chamber", "hive", "pollen")
+        categories = SHARED_MASK_CATEGORIES
         local = frame_categories(read_project_info(self.project_path))
         counts = {
             category: {"total": 0, "masks": 0, "bbox_only": 0, "videos": 0}
@@ -703,7 +713,8 @@ class ProjectOverviewDialog(QDialog):
                 if category not in categories or category in local:
                     continue
 
-                video_had_any = True
+                # "Videos with any of these" keeps meaning chamber, hive or pollen ball.
+                video_had_any = video_had_any or category in ("chamber", "hive", "pollen")
                 video_categories.add(category)
                 counts[category]["total"] += 1
 

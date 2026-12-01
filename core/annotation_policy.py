@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from core.annotation_scope import frame_categories, read_project_info
-from core.categories import CATEGORIES, BROOD_CATEGORIES, category_label
+from core.categories import CATEGORIES, BROOD_ANNOTATION_CATEGORIES, UNCLEAR_BROOD, category_label
 from core.contributors import utc_now
 from core.project_sync import _write_json, require_working_project
 
@@ -25,16 +25,18 @@ def category_policies(info):
     saved = policy.get('categories', {})
     # All brood stages share one meaning (the dialog sets them together), so a stage added after
     # the policy was saved takes the meaning its saved stages agree on, without re-confirmation.
-    brood_meanings = {saved[c].get('meaning', 'unconfirmed') for c in BROOD_CATEGORIES if c in saved}
+    brood_meanings = {saved[c].get('meaning', 'unconfirmed') for c in BROOD_ANNOTATION_CATEGORIES if c in saved}
     brood_default = next(iter(brood_meanings)) if len(brood_meanings) == 1 else 'unconfirmed'
     result = {}
     for category in CATEGORIES:
         scope = 'frame' if category in local else 'video'
         entry = saved.get(category, {})
-        if entry.get('scope', scope) != scope:
+        # Brood scope follows the hive scope now. A policy saved while brood was always per frame
+        # keeps its confirmed meaning and takes the current scope; other mismatches stay errors.
+        if entry.get('scope', scope) != scope and category not in BROOD_ANNOTATION_CATEGORIES:
             raise ValueError(f'{category_label(category)} policy conflicts with stored annotation scope. '
                              'Use project import for scope conversion, not a metadata change.')
-        meaning = entry.get('meaning', brood_default if category in BROOD_CATEGORIES else 'unconfirmed')
+        meaning = entry.get('meaning', brood_default if category in BROOD_ANNOTATION_CATEGORIES else 'unconfirmed')
         if meaning not in MEANINGS:
             raise ValueError(f'Unknown label meaning for {category}: {meaning}')
         result[category] = {'scope': scope, 'meaning': meaning}
@@ -66,7 +68,9 @@ def guidance(entry):
 def temporal_support(category):
     if category == 'hive':
         return 'Optional batch history; configured separately'
-    if category in BROOD_CATEGORIES:
+    if category == UNCLEAR_BROOD:
+        return 'None: annotation only, not used to train the brood model'
+    if category in BROOD_ANNOTATION_CATEGORIES:
         return 'Experimental batch history; configured separately'
     if category == 'nectar':
         return 'Planned: batch inference and history (unavailable)'

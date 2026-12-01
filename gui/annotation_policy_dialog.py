@@ -10,7 +10,7 @@ from core.annotation_policy import (MEANINGS, SCOPES, category_policies, default
                                     guidance, policy_needs_confirmation, policy_signature, policy_text,
                                     save_policy, temporal_support)
 from core.annotation_scope import read_project_info
-from core.categories import CATEGORIES, BROOD_CATEGORIES, category_label
+from core.categories import CATEGORIES, BROOD_ANNOTATION_CATEGORIES, category_label
 from core.import_review import review_rows
 from core.assigned_work import workspace
 
@@ -26,7 +26,7 @@ class PolicyTable(QWidget):
         self.scopes = {}
         self.groups = {}
         for category in CATEGORIES:
-            group = 'brood' if category in BROOD_CATEGORIES else category
+            group = 'brood' if category in BROOD_ANNOTATION_CATEGORIES else category
             self.groups.setdefault(group, []).append(category)
         self.rows = list(self.groups)
         layout = QVBoxLayout(self)
@@ -48,13 +48,14 @@ class PolicyTable(QWidget):
                 item.setToolTip(text)
                 self.table.setItem(row, column, item)
             if group == 'brood':
-                self.table.item(row, 0).setToolTip('All brood and queen brood stages; segmentation labels remain separate.')
+                self.table.item(row, 0).setToolTip('All brood and queen brood stages, and Not Clear brood; segmentation labels remain separate.')
             scope_combo = QComboBox()
             saved_scope = entries[category]['scope']
             for key, scope_label in SCOPES.items():
                 scope_combo.addItem(scope_label, key)
                 if key != saved_scope and not (new and group == 'hive'):
-                    tip = 'Requires project import conversion' if group == 'hive' else 'Not implemented yet'
+                    tip = ('Requires project import conversion' if group == 'hive' else
+                           'Brood follows the hive scope' if group == 'brood' else 'Not implemented yet')
                     scope_combo.setItemData(scope_combo.findData(key), tip, Qt.ItemDataRole.ToolTipRole)
             scope_combo.setCurrentIndex(scope_combo.findData(saved_scope))
             scope_combo.currentIndexChanged.connect(lambda unused, g=group: self._scope_requested(g))
@@ -115,8 +116,13 @@ class PolicyTable(QWidget):
                 'Hive annotations support both scopes, but an existing project cannot switch them here.\n\n'
                 f'Create a destination project with hive scope "{SCOPES[requested]}", then use '
                 'File > Import From Project... in that project to preview and convert copies of the annotations.')
+        elif group == 'brood':
+            title = 'Brood Follows Hive Scope'
+            message = ('Brood labels are stored the same way as hive labels in this project: shared across '
+                       'the video when hive is, per frame in "Per frame (visible nest)" projects. '
+                       'They cannot be switched separately.')
         else:
-            label = 'Brood (all brood and queen brood stages)' if group == 'brood' else category_label(group)
+            label = category_label(group)
             title = 'Scope Not Implemented'
             message = f'Sorry, "{SCOPES[requested]}" annotations for {label} have not been implemented yet.'
         QMessageBox.information(
@@ -133,10 +139,12 @@ class PolicyTable(QWidget):
         if scope == category_policies(self.info)['hive']['scope']:
             return
         self.info = {'hive_annotation_scope': scope}
-        with QSignalBlocker(combo):
-            combo.setCurrentIndex(combo.findData(scope))
-        self.meanings['hive'].setCurrentIndex(self.meanings['hive'].findData(
-            'visible' if scope == 'frame' else 'full_extent'))
+        # Brood follows the hive scope, so its row changes with it.
+        for group in ('hive', 'brood'):
+            with QSignalBlocker(self.scopes[group]):
+                self.scopes[group].setCurrentIndex(self.scopes[group].findData(scope))
+            self.meanings[group].setCurrentIndex(self.meanings[group].findData(
+                'visible' if scope == 'frame' else 'full_extent'))
         self.update_guidance('hive')
         self.hive_scope_changed.emit(scope)
 

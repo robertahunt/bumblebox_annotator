@@ -96,7 +96,8 @@ class AnnotationPolicyGuiTests(PolicyFixture):
         info = _read_json(self.dest / 'annotations/project.json')
         entries = category_policies(info)
         for category in BROOD_CATEGORIES:
-            self.assertEqual(entries[category], {'scope': 'frame', 'meaning': 'full_extent'})
+            # Brood is stored like hive.
+            self.assertEqual(entries[category], {'scope': entries['hive']['scope'], 'meaning': 'full_extent'})
         self.assertEqual(entries['nectar'], category_policies(self.dest_info)['nectar'])
         reopened = PolicyTable(info)
         self.addCleanup(reopened.close)
@@ -156,15 +157,16 @@ class AnnotationPolicyGuiTests(PolicyFixture):
                     saved = before[table.groups[group][0]]['scope']
                     requested = 'video' if saved == 'frame' else 'frame'
                     combo = table.scopes[group]
-                    self.assertEqual(combo.itemData(combo.findData(requested), Qt.ItemDataRole.ToolTipRole),
-                                     'Not implemented yet')
+                    tip, text = (('Brood follows the hive scope', 'cannot be switched separately')
+                                 if group == 'brood' else ('Not implemented yet', 'not been implemented'))
+                    self.assertEqual(combo.itemData(combo.findData(requested), Qt.ItemDataRole.ToolTipRole), tip)
                     with patch.object(QMessageBox, 'information') as notice:
                         for _ in range(2):
                             combo.setCurrentIndex(combo.findData(requested))
                             self.assertEqual(combo.currentData(), saved)
                             self.assertEqual(table.entries(), before)
                         self.assertEqual(notice.call_count, 2)
-                        self.assertIn('not been implemented', notice.call_args.args[2])
+                        self.assertIn(text, notice.call_args.args[2])
                         self.assertIn(table.table.item(row, 0).text(), notice.call_args.args[2])
 
     def test_existing_hive_scope_requires_conversion_and_preserves_saved_annotations(self):

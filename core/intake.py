@@ -25,6 +25,7 @@ import numpy as np
 from core.annotation_policy import policy_signature
 from core.assigned_work import (ASSIGNMENTS, _editable, _frame, _verified_json, assignment_status, latest_snapshot,
                                 read_assignments, require_full_project)
+from core.categories import SHARED_MASK_CATEGORIES
 from core.contributors import utc_now
 from core.project_delta import apply_delta, bytes_record, delete_rollback_bundle, file_record, rollback_bundles
 from core.project_sync import (SyncConflictError, _read_json, _read_local_state, _safe_child, _sync_location,
@@ -53,7 +54,7 @@ def _write_state(project, state):
     _write_json(_safe_child(Path(project), STATE), state)
 
 
-SHARED_CATEGORIES = ('chamber', 'hive', 'pollen')  # the masks a video can carry for all of its frames
+SHARED_CATEGORIES = SHARED_MASK_CATEGORIES  # the masks a video can carry for all of its frames
 
 
 def held_work(project):

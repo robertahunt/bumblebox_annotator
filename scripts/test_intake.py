@@ -7,8 +7,8 @@ from core.annotation import AnnotationManager
 from core.assigned_work import publish_work, read_assignments, save_assignments
 from core.assigned_workspace import PreparedAssignedDownload
 from core.import_review import validate_coco_reviews
-from core.intake import (CHANGED_HERE, REVIEW_OPEN, STATE, PreparedIntake, accept_work, held_categories, held_work, is_held,
-                         prune_bundles, read_state, real_changes, release)
+from core.intake import (CHANGED_HERE, REVIEW_OPEN, SHARED_CATEGORIES, STATE, PreparedIntake, accept_work, held_categories,
+                         held_work, is_held, prune_bundles, read_state, real_changes, release)
 from core.project_delta import rollback_bundles
 from core.project_sync import _inventory
 from core.submission_review import PreparedSubmissionReview, approve_review, review_queue
@@ -170,9 +170,10 @@ class IntakeTests(unittest.TestCase):
                                  row['video'], row['revision'], row['id']).apply()
         self.assertEqual(held_work(self.source), {})
         self.assertFalse(self.intake()['updated'])
-        # In the project but not approved: held, and since what it changed is not known here, all of it.
+        # In the project but not approved: held, and since what it changed is not known here, all of it
+        # (shared brood included).
         self.assertEqual(held_work(self.source),
-                         {'alpha': {'frames': [0], 'shared': ['chamber', 'hive', 'pollen']}})
+                         {'alpha': {'frames': [0], 'shared': sorted(SHARED_CATEGORIES)}})
         self.edit(self.source, actor=self.coordinator, pixel=(2, 2))  # a correction made during the review
         mine = self.files(self.source)
         self.publish(pixel=(1, 1), ready=True)
@@ -337,7 +338,7 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual((frames, shared), ({3, 4, 6, 8}, {'hive'}))
         legacy = 'annotations/png/v/video_annotations.png'  # one file for every video-wide mask: any of them may differ
         self.assertEqual(real_changes([legacy], {legacy: png(mask)}.get, {legacy: png(other)}.get),
-                         (set(), {'chamber', 'hive', 'pollen'}))
+                         (set(), set(SHARED_CATEGORIES)))
 
     def test_a_changed_assignment_keeps_what_was_held_until_it_is_released(self):
         self.publish()

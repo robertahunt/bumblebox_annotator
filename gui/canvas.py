@@ -2,7 +2,7 @@
 Image canvas with zoom, pan, and annotation capabilities
 """
 
-from core.categories import (CATEGORIES, BROOD_CATEGORIES, CATEGORY_COLORS,
+from core.categories import (CATEGORIES, BROOD_ANNOTATION_CATEGORIES, CATEGORY_COLORS,
                              MASK_ATTRIBUTES, category_label)
 from gui.category_menu import add_category_menu_actions
 
@@ -1656,7 +1656,7 @@ class ImageCanvas(QGraphicsView):
             # Search in approximate visual top-to-bottom order.
             masks_to_search = [
                 ('bee', self.bee_mask),
-                *[(cat, self._get_mask_array_by_category(cat)) for cat in reversed(BROOD_CATEGORIES)],
+                *[(cat, self._get_mask_array_by_category(cat)) for cat in reversed(BROOD_ANNOTATION_CATEGORIES)],
                 ('nectar', self.nectar_mask),
                 ('pollen', self.pollen_mask),
                 ('hive', self.hive_mask),
@@ -2038,8 +2038,8 @@ class ImageCanvas(QGraphicsView):
         neighbor_fill_action = QAction("Fill to Neighboring Masks", self)
         neighbor_fill_action.setEnabled(fill_action.isEnabled())
         neighbor_scope = (
-            "other brood masks of every stage, including queen brood,"
-            if self.editing_instance_category in BROOD_CATEGORIES
+            "other brood masks of every stage, including queen brood and Not Clear,"
+            if self.editing_instance_category in BROOD_ANNOTATION_CATEGORIES
             else "other masks of the same category"
         )
         neighbor_fill_action.setToolTip(
@@ -2764,7 +2764,7 @@ class ImageCanvas(QGraphicsView):
         boundary_mask = None
         if use_neighbor_masks:
             category = self.editing_instance_category
-            for neighbor_category in (BROOD_CATEGORIES if category in BROOD_CATEGORIES
+            for neighbor_category in (BROOD_ANNOTATION_CATEGORIES if category in BROOD_ANNOTATION_CATEGORIES
                                       else (category,)):
                 neighbors = self._get_mask_array_by_category(neighbor_category)
                 if neighbors is None:
@@ -3523,7 +3523,7 @@ class ImageCanvas(QGraphicsView):
             for instance_id in self._stored_instance_ids(category, mask_array):
                 if instance_id > 0 and self.is_instance_enabled(instance_id, category):
                     mask_lookup[instance_id] = (category, mask_array)
-        render_order = ('chamber', 'hive', 'pollen', 'nectar') + BROOD_CATEGORIES + ('bee',)
+        render_order = ('chamber', 'hive', 'pollen', 'nectar') + BROOD_ANNOTATION_CATEGORIES + ('bee',)
         all_instance_ids = [iid for cat in render_order
                             for iid, (category, _) in mask_lookup.items() if category == cat]
 
@@ -3995,7 +3995,7 @@ class ImageCanvas(QGraphicsView):
                 ('hive', self.hive_mask),
                 ('pollen', self.pollen_mask),
                 ('nectar', self.nectar_mask),
-                *[(cat, self._get_mask_array_by_category(cat)) for cat in BROOD_CATEGORIES],
+                *[(cat, self._get_mask_array_by_category(cat)) for cat in BROOD_ANNOTATION_CATEGORIES],
                 ('bee', self.bee_mask),
             ]:
                 if mask_array is None:

@@ -12,12 +12,13 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from core.categories import STANDARD_BROOD_CATEGORIES, QUEEN_BROOD_CATEGORIES
+from core.categories import BROOD_GROUP_CATEGORIES, STANDARD_BROOD_CATEGORIES, QUEEN_BROOD_CATEGORIES
 from gui.main_window import MainWindow
 from gui.toolbar import AnnotationToolbar
 
 
-GROUPS = {'brood': STANDARD_BROOD_CATEGORIES, 'queen_brood': QUEEN_BROOD_CATEGORIES}
+# The Brood group also switches Not Clear brood.
+GROUPS = {'brood': BROOD_GROUP_CATEGORIES, 'queen_brood': QUEEN_BROOD_CATEGORIES}
 
 
 class BroodVisibilityTests(unittest.TestCase):
@@ -161,7 +162,7 @@ class BroodVisibilityTests(unittest.TestCase):
         window.on_show_bboxes_changed(False)
         window.on_show_segmentations_changed(False)
         toolbar.brood_visibility_checkbox.click()
-        self.assert_group(toolbar, 'brood', STANDARD_BROOD_CATEGORIES)
+        self.assert_group(toolbar, 'brood', BROOD_GROUP_CATEGORIES)
         self.assertFalse(canvas.show_segmentations)
         self.assertFalse(canvas.show_bboxes)
         self.assertFalse(canvas.bbox_items_map)
@@ -172,7 +173,7 @@ class BroodVisibilityTests(unittest.TestCase):
         self.assertNotIn(1, canvas.bbox_items_map)
         self.assertEqual(set(canvas.bbox_items_map), {2, 3, 4, 5})
         toolbar.brood_visibility_actions[STANDARD_BROOD_CATEGORIES[1]].trigger()
-        selection = STANDARD_BROOD_CATEGORIES[:1] + STANDARD_BROOD_CATEGORIES[2:]
+        selection = BROOD_GROUP_CATEGORIES[:1] + BROOD_GROUP_CATEGORIES[2:]
         window.on_space_toggle_annotation_overlays()
         window.on_space_toggle_annotation_overlays()
         self.assert_group(toolbar, 'brood', selection)

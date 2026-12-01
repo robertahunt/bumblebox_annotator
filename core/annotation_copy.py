@@ -5,6 +5,7 @@ from copy import deepcopy
 import numpy as np
 
 from core.annotation_scope import frame_categories
+from core.categories import category_label
 
 
 def training_copy_targets(current_index, video_id, video_ids, splits, selected):
@@ -36,7 +37,7 @@ def selected_copy_masks(annotations, keys, project_info):
         instance_id, category = key
         if category not in local_categories:
             raise ValueError(
-                f'{category.title()} labels are shared across the video in this project. '
+                f'{category_label(category)} labels are shared across the video in this project. '
                 'They cannot be copied to training frames only. For nest labeling, '
                 'use a project created with Per frame (visible nest).')
         matches = [ann for ann in annotations if annotation_key(ann) == key]

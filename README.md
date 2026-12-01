@@ -202,7 +202,9 @@ bee_annotator/
 ## Experimental Brood Workflow
 
 See [Brood Segmentation](docs/brood_segmentation.md) for visible-only brood labels,
-ten-class training (including queen brood), and optional experimental history-informed batch maps.
+ten-class training (including queen brood), a Not Clear label for brood whose stage
+cannot be made out (annotation only, greyed out in brood training), brood stored
+per video wherever hive is, and optional experimental history-informed batch maps.
 
 ## License
 

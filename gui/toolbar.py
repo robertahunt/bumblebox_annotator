@@ -2,7 +2,7 @@
 Annotation toolbar with tools and controls
 """
 
-from core.categories import (STANDARD_BROOD_CATEGORIES, QUEEN_BROOD_CATEGORIES,
+from core.categories import (BROOD_GROUP_CATEGORIES, QUEEN_BROOD_CATEGORIES,
                              BROOD_DESCRIPTIONS, CATEGORY_LABELS, category_label)
 from gui.category_menu import add_category_menu_actions
 
@@ -248,7 +248,7 @@ class AnnotationToolbar(QWidget):
         self.brood_visibility_groups = {}
         self.brood_visibility_checkboxes = {}
         for name, title, categories in (
-            ('brood', 'Brood', STANDARD_BROOD_CATEGORIES),
+            ('brood', 'Brood', BROOD_GROUP_CATEGORIES),
             ('queen_brood', 'Queen brood', QUEEN_BROOD_CATEGORIES),
         ):
             self.brood_visibility_groups[name] = categories

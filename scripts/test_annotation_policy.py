@@ -12,7 +12,7 @@ import numpy as np
 from core.annotation import AnnotationManager
 from core.annotation_policy import (category_policies, default_policy, policy_needs_confirmation,
                                     save_policy, temporal_support)
-from core.categories import BROOD_CATEGORIES, CATEGORIES
+from core.categories import BROOD_ANNOTATION_CATEGORIES, CATEGORIES
 from core.contributors import new_session
 from core.import_review import (REVIEW_FILE, complete_review, read_reviews, require_reviewed,
                                review_rows, review_status, validate_coco_reviews)
@@ -76,12 +76,13 @@ class AnnotationPolicyTests(PolicyFixture):
     def test_brood_stages_added_later_take_the_saved_brood_meaning(self):
         info = deepcopy(self.source_info)
         saved = info['annotation_policy']['categories']
-        added = ('queen_brood_early', 'queen_brood_early_middle')
+        # Not Clear brood came later too, and shares the brood meaning.
+        added = ('queen_brood_early', 'queen_brood_early_middle', 'brood_unclear')
         for category in added:
             saved.pop(category)
         for meaning in ('visible', 'full_extent'):
             with self.subTest(meaning=meaning):
-                for category in set(BROOD_CATEGORIES) - set(added):
+                for category in set(BROOD_ANNOTATION_CATEGORIES) - set(added):
                     saved[category]['meaning'] = meaning
                 policies = category_policies(info)
                 for category in added:
