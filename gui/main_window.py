@@ -91,6 +91,8 @@ from core.validation_review import (
     video_has_selected_bee_masks,
 )
 from training.coco_video_export import export_coco_per_video
+from training.coco_export_record import (SPLITS as EXPORT_SPLITS, changes_since_export, export_inputs,
+                                         forget_export, record_export)
 from training.yolo_trainer import YOLOTrainingWorker
 from training.yolo_trainer_instance_focused import YOLOTrainingWorkerInstanceFocused
 from training.yolo_trainer_bbox import YOLOTrainingWorkerBBox
@@ -6403,6 +6405,8 @@ class MainWindow(QMainWindow):
         if config_dialog.exec():
             config = config_dialog.get_config()
             
+            if not self._check_skipped_export(config):
+                return  # Export COCO Annotations was unticked and the last export is out of date
             # Export COCO annotations if requested; training then starts without waiting for OK
             export_note = None
             if config.get('export_coco', True):
@@ -9418,6 +9422,8 @@ class MainWindow(QMainWindow):
         if config_dialog.exec():
             config = config_dialog.get_config()
             
+            if not self._check_skipped_export(config):
+                return  # Export COCO Annotations was unticked and the last export is out of date
             # Export COCO annotations if requested; training then starts without waiting for OK
             export_note = None
             if config.get('export_coco', True):
@@ -9572,6 +9578,8 @@ class MainWindow(QMainWindow):
         if config_dialog.exec():
             config = config_dialog.get_config()
             
+            if not self._check_skipped_export(config):
+                return  # Export COCO Annotations was unticked and the last export is out of date
             # Export COCO annotations if requested; training then starts without waiting for OK
             export_note = None
             if config.get('export_coco', True):
@@ -9752,6 +9760,8 @@ class MainWindow(QMainWindow):
         if config_dialog.exec():
             config = config_dialog.get_config()
             
+            if not self._check_skipped_export(config):
+                return  # Export COCO Annotations was unticked and the last export is out of date
             # Export COCO annotations if requested; training then starts without waiting for OK
             export_note = None
             if config.get('export_coco', True):
@@ -9841,15 +9851,18 @@ class MainWindow(QMainWindow):
             )
             return
         
-        # Ask if user wants to re-export COCO annotations
+        # Ask if user wants to re-export COCO annotations, saying whether the last export is up to date
+        changes = self._changes_since_export()
+        status = ("The last COCO export is up to date with the annotations." if not changes else
+                  "The last COCO export is not up to date:\n\n" + '\n\n'.join(f'• {line}' for line in changes))
         reply = QMessageBox.question(
             self,
             "Export COCO Annotations?",
             "Frame-level validation uses COCO export format.\n\n"
-            "Do you want to export/update COCO annotations before running validation?\n\n"
-            "(Recommended if you have made recent changes to annotations)",
+            f"{status}\n\n"
+            "Do you want to export/update COCO annotations before running validation?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes
+            QMessageBox.StandardButton.Yes if changes else QMessageBox.StandardButton.No
         )
         
         if reply == QMessageBox.StandardButton.Yes:
@@ -10101,6 +10114,48 @@ class MainWindow(QMainWindow):
                 worker.stop()
                 worker.wait(5000)
     
+    def _changes_since_export(self):
+        """What the last COCO export is missing; [] when it is up to date (training/coco_export_record.py)."""
+        try:
+            if self.current_frame_idx is not None:
+                # The check reads the annotation files, as an export does, so unsaved edits are saved first.
+                self._save_annotation_sources(refresh_next_id=True)
+            videos = {split: self.project_manager.get_videos_by_split(split) for split in EXPORT_SPLITS}
+            return changes_since_export(self.project_path, videos, self.annotation_manager.class_names)
+        except Exception as error:
+            return [f'The app could not check the last export: {error}']
+
+    def _ask_about_out_of_date_export(self, changes):
+        """Ask what to do about an out-of-date export: 'export', 'train' (on the old export) or None (cancel)."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Export Out of Date")
+        box.setText("Export COCO Annotations is unticked, so training will use the last export, "
+                    "which is not up to date.")
+        box.setInformativeText('\n\n'.join(f'• {line}' for line in changes))
+        export_now = box.addButton("Export Now", QMessageBox.ButtonRole.AcceptRole)
+        train_anyway = box.addButton("Train on Last Export", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(export_now)
+        box.exec()
+        return {export_now: 'export', train_anyway: 'train'}.get(box.clickedButton())
+
+    def _check_skipped_export(self, config):
+        """With Export COCO Annotations unticked, say what the last export is missing before training on it.
+
+        Returns False to stop. Export Now ticks the export for this run; nothing is asked when the last
+        export is up to date.
+        """
+        if config.get('export_coco', True) or not self.project_path:
+            return True
+        changes = self._changes_since_export()
+        if not changes:
+            return True
+        choice = self._ask_about_out_of_date_export(changes)
+        if choice == 'export':
+            config['export_coco'] = True
+        return choice is not None
+
     def export_coco_format(self, confirm=True):
         """Export annotations in COCO format (train, val, and test splits only - inference split is excluded).
 
@@ -10130,7 +10185,18 @@ class MainWindow(QMainWindow):
                     "Please import videos and assign them to splits first."
                 )
                 return
-            
+
+            # Note what this export reads, so training on it later can say what it is missing. The old
+            # record goes first: an export that stops part-way leaves none.
+            forget_export(self.project_path)
+            try:
+                export_record_inputs = export_inputs(
+                    self.project_path, {'train': train_videos, 'val': val_videos, 'test': test_videos},
+                    self.annotation_manager.class_names)
+            except Exception as error:  # the export itself can go ahead; training will say it cannot tell
+                print(f'Warning: could not record what this COCO export reads: {error}')
+                export_record_inputs = None
+
             # Calculate total videos to process
             total_videos = len(train_videos) + len(val_videos) + len(test_videos)
             
@@ -10224,7 +10290,12 @@ class MainWindow(QMainWindow):
             
             # Close progress dialog
             progress.setValue(total_videos)
-            
+            if export_record_inputs is not None:
+                try:
+                    record_export(self.project_path, export_record_inputs)
+                except Exception as error:  # the export is fine; training will say it cannot tell
+                    print(f'Warning: could not record this COCO export: {error}')
+
             # Show success message
             files_list = '\n'.join(coco_files_generated)
             held_note = ''

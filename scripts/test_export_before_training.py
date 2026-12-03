@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from scripts import test_workspaces as fixture
+from training.coco_export_record import NO_RECORD, RECORD
 
 FLOWS = [  # menu action, worker class it starts, extra configuration
     ('train_yolo_model_instance_focused', 'YOLOTrainingWorkerInstanceFocused', {}),
@@ -51,10 +52,60 @@ class ExportBeforeTrainingTests(unittest.TestCase):
         self.critical.assert_called_once()
         self.assertIn('imported frames need review', self.critical.call_args.args[2])
 
-    def run_flow(self, action, worker_name, extra, export_result):
+    def test_every_export_records_what_it_read_and_a_failed_one_leaves_no_record(self):
+        self.window.export_coco_format(confirm=False)
+        self.assertTrue((self.source / RECORD).exists())
+        self.assertEqual(self.window._changes_since_export(), [])
+        with patch('gui.main_window.export_coco_per_video', side_effect=ValueError('imported frames need review')):
+            self.assertIsNone(self.window.export_coco_format(confirm=False))
+        self.assertFalse((self.source / RECORD).exists())  # what is on disk now is not a finished export
+        self.assertEqual(self.window._changes_since_export(), [NO_RECORD])
+
+    def edit_after_export(self):
+        self.window.export_coco_format(confirm=False)
+        frame = self.source / 'annotations/json/alpha/frame_000001.json'
+        frame.write_text(frame.read_text() + '\n')
+
+    def test_unticked_export_trains_without_asking_when_the_last_export_is_up_to_date(self):
+        self.window.export_coco_format(confirm=False)
+        for action, worker_name, extra in FLOWS:
+            with self.subTest(action), patch.object(self.window, '_ask_about_out_of_date_export') as ask:
+                export, worker, _ = self.run_flow(action, worker_name, extra, 'Exported', export_coco=False)
+                ask.assert_not_called()
+                export.assert_not_called()
+                worker.return_value.start.assert_called_once()
+
+    def test_unticked_export_says_what_the_last_export_is_missing_and_asks(self):
+        self.edit_after_export()
+        for choice, exports, trains in (('export', True, True), ('train', False, True), (None, False, False)):
+            for action, worker_name, extra in FLOWS:
+                with self.subTest(action=action, choice=choice), \
+                        patch.object(self.window, '_ask_about_out_of_date_export', return_value=choice) as ask:
+                    export, worker, _ = self.run_flow(action, worker_name, extra, 'Exported', export_coco=False)
+                    ask.assert_called_once()
+                    self.assertEqual(ask.call_args.args[0],
+                                     ['Annotations changed in 1 video since the export: alpha.'])
+                    self.assertEqual(export.called, exports)
+                    self.assertEqual(worker.return_value.start.called, trains)
+
+    def test_frame_level_validation_says_whether_the_export_is_up_to_date(self):
+        self.window.export_coco_format(confirm=False)
+        dialog = MagicMock()
+        dialog.exec.return_value = False  # stop at the configuration dialog
+        with patch('gui.main_window.FrameLevelValidationConfigDialog', return_value=dialog):
+            self.window.analyze_frame_level_validation()
+            self.assertIn('The last COCO export is up to date', self.question.call_args.args[2])
+            self.assertEqual(self.question.call_args.args[4], QMessageBox.StandardButton.No)
+            frame = self.source / 'annotations/json/alpha/frame_000001.json'
+            frame.write_text(frame.read_text() + '\n')
+            self.window.analyze_frame_level_validation()
+            self.assertIn('Annotations changed in 1 video since the export: alpha.', self.question.call_args.args[2])
+            self.assertEqual(self.question.call_args.args[4], QMessageBox.StandardButton.Yes)
+
+    def run_flow(self, action, worker_name, extra, export_result, export_coco=True):
         dialog = MagicMock()
         dialog.exec.return_value = True
-        dialog.get_config.return_value = dict(extra, export_coco=True, epochs=1)
+        dialog.get_config.return_value = dict(extra, export_coco=export_coco, epochs=1)
         progress = MagicMock(training_completed=False, training_failed=False)
         with patch('gui.main_window.TrainingConfigDialog', return_value=dialog) as self.dialog_class, \
                 patch('gui.main_window.TrainingProgressDialog', return_value=progress), \
