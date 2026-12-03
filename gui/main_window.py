@@ -970,7 +970,13 @@ class MainWindow(QMainWindow):
         import_project_action = QAction('Import From Project...', self)
         import_project_action.triggered.connect(self.import_project_data)
         file_menu.addAction(import_project_action)
-        
+
+        nest_map_action = QAction('Nest Map Labeler (circles and polygons)...', self)
+        nest_map_action.setToolTip('Draw and edit the LabelMe circle, polygon and point nest maps of '
+                                   'composite nest images, as the BumbleBox LabelNests tool did.')
+        nest_map_action.triggered.connect(lambda checked=False: self.open_nest_map_labeler())
+        file_menu.addAction(nest_map_action)
+
         file_menu.addSeparator()
         
         save_action = QAction("&Save", self)
@@ -5062,6 +5068,13 @@ class MainWindow(QMainWindow):
             
     def load_project(self, path):
         """Load a project from path"""
+        from core.nest_map_project import is_nest_map_project
+        if is_nest_map_project(path):
+            # A nest map project (circles and polygons on composite images) opens in its own window and
+            # leaves the annotation project open here.
+            self.add_recent_project(path)
+            self.open_nest_map_labeler(project=path)
+            return
         if not self.workflow.assignments_page.confirm_discard():
             return
         try:
@@ -5146,7 +5159,13 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Error", f"Failed to load project: {str(e)}")
             import traceback
             traceback.print_exc()
-            
+
+    def open_nest_map_labeler(self, project=None):
+        """Open the circle/polygon nest map labeler, on a nest map project or where it was left."""
+        from gui.nest_map_labeler import open_nest_map_labeler
+        projects_dir = Path(self.project_path).parent if self.project_path else self.default_projects_dir
+        open_nest_map_labeler(self, project=project, projects_dir=projects_dir)
+
     def import_project_data(self):
         """Import saved copies, then discard stale canvas/cache data before reload."""
         if not self.project_path:
@@ -13717,6 +13736,10 @@ class MainWindow(QMainWindow):
             return
         if not self.workflow.prepare_close():
             event.ignore()
+            return
+        nest_maps = getattr(self, '_nest_map_labeler', None)
+        if nest_maps is not None and nest_maps.isVisible() and not nest_maps.close():
+            event.ignore()  # the labeler has unsaved changes the user chose to keep
             return
 
         if self.is_playing:

@@ -206,6 +206,15 @@ ten-class training (including queen brood), a Not Clear label for brood whose st
 cannot be made out (annotation only, greyed out in brood training), brood stored
 per video wherever hive is, and optional experimental history-informed batch maps.
 
+## Nest Maps (Circles and Polygons)
+
+**File > Nest Map Labeler (circles and polygons)...** draws and edits the LabelMe nest
+maps of BumbleBox composite nest images, in place of the legacy LabelNests tool: circles
+for brood and pots, polygons for egg patches, points for eggs. The maps are edited in
+nest map projects, which hold copies so the originals stay as they were. Open one with
+**File > Open Project...** like any project; the 2021 data is `2021_vosnesenskii`. See
+[Nest Map Labeler](docs/nest_maps.md).
+
 ## License
 
 MIT

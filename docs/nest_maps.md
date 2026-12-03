@@ -1,0 +1,287 @@
+# Nest Map Labeler
+
+**File > Nest Map Labeler (circles and polygons)...** opens a separate window for the
+BumbleBox nest maps: circles for larvae, pupae and pots, polygons for egg patches and
+the nest outline, and points for eggs. Each map is drawn on one composite nest image
+per colony and day, such as `2021 Data Analysis/Composite Nest Images`. It replaces the
+legacy BumbleBox `LabelNests_GUI` and the LabelMe window it opened. The window does not
+need an annotation project open.
+
+## Projects
+
+Labels are edited in a **nest map project**: a folder holding copies of the composites,
+their labels and the ramp tables, so the folder they were copied from stays as it was.
+The 2021 data is the project `2021_vosnesenskii`, made on 2026-12-02 in
+`/home/august/Dropbox/bee_annotator/projects/` next to the annotation projects:
+
+```
+2021_vosnesenskii/
+    nest_map_project.json     what it is, what it was copied from, where the recordings are
+    README.md                 the same, for people
+    copy_manifest.csv         every copied file with its size and SHA-256
+    Composite Nest Images/    the copied composites, labels, CSVs, annotated images, labelmerc
+    analysis/outputs/data/    ramp_metadata.csv and temperature_minutes.csv.gz
+```
+
+It holds 316 files (1.51 GB) copied from
+`~/Desktop/2021 Data Analysis/Composite Nest Images` and that analysis's
+`outputs/data`. Each file was read back and checked against its original. The
+originals were checked unchanged afterwards. File times are kept, so the banner's
+"CSV older than the labels" warnings still hold. The 141 macOS `._` files and one
+`.DS_Store` were not copied. Recordings and composite frames, hundreds of gigabytes, are
+not copied. The project names their folders and they are also found on a connected
+drive by name.
+
+- **File > Open Project...** in the annotator, or **File > Recent Projects**, opens a
+  nest map project in this window and leaves the annotation project open. In the
+  labeler use **File > Open Project...** (Ctrl+Shift+O).
+- **File > New Project...** makes another one. Name it, choose where to make it, and
+  choose the folder of composites and the ramp tables to copy. The copy is made in a
+  hidden folder and renamed into place only when every file has been copied and
+  checked, so a cancelled or failed copy leaves nothing behind.
+- While a project is open, its title is in the window title. Its ramp tables are used,
+  and folder choices under **Folders** are saved in its project file.
+- `core.nest_map_project.verify_project` rechecks a project against its manifest. It
+  reports edited labels, CSVs and annotated images as edited, and any other difference
+  as changed.
+
+The labeler opens where you left off: the last project, folder and image. The first
+time, it opens a nest map project in the annotator's projects folder. Without one, it
+looks for the 2021 data by folder name:
+
+- the composites: a `Composite Nest Images` folder on the Desktop or one folder below
+  it, in a Dropbox folder, or in the home folder;
+- the recordings: `Spring_2021_low_elevation` at the top of a connected drive (under
+  `/media/<user>`, `/run/media/<user>` or `/Volumes`). If only the halfway frames are
+  connected, it uses `2021 Data Nest Images` instead.
+
+Opening a folder that was copied into a project, outside the project, works, but the
+banner says that edits there change the original.
+
+To run it without the annotator, give it a project or a folder:
+
+```bash
+python -m gui.nest_map_labeler "/home/august/Dropbox/bee_annotator/projects/2021_vosnesenskii"
+```
+
+## Files
+
+The labeler reads and writes LabelMe files, so LabelMe, LabelNests and the 2021 analysis
+(`BuzzAnalysis/nest_labeling.py`, `analysis/audit/prepare_nest_comparisons.py`) keep
+working. Beside each `<name>.png`:
+
+| File | Written when you save |
+| --- | --- |
+| `<name>.json` | LabelMe shapes. Other keys (version, flags, the embedded image) are kept. A map saved without changes is rewritten byte for byte. |
+| `<name>.csv` | Brood-map rows: one per circle or point, one per polygon vertex. They match the LabelNests "Convert all JSON files to CSV" output byte for byte. On by default (**File > Write CSV When Saving**). |
+| `<name>_annotated.png` | The image with every shape and a legend, in the LabelNests colours. On by default (**File > Write Annotated Image When Saving**). |
+
+Before the first save in a session overwrites a JSON or CSV, its previous version is
+copied into the hidden `.nest_map_history/` folder beside it. Each file is copied once
+per session, not once per save. The copies end in `.bak`, so searches for `*.json` or
+`*.csv` do not find them. **File > Remove This Image's Labels...** (Ctrl+Delete) moves the
+JSON into that folder rather than deleting it.
+
+**File > Write CSVs for Every Labelled Image...** rewrites every CSV from its JSON, as the
+LabelNests button did. As of 2026-12-02, one 2021 CSV was older than its JSON and two
+rows short (colony 5, 2021-06-10), and colony 39 had no CSV. The banner reports a CSV or
+annotated image that is missing or older than its labels.
+
+The label list comes from a `labelmerc` beside the images or one folder up, the same
+file LabelMe used. **File > Load Labels File (labelmerc)...** reads another one. Labels
+found in a map but missing from the list are added to it.
+
+## Days and colonies
+
+Open a colony folder, or a folder of colony folders to list every colony. **A** and
+**D** move to the previous and next image in the **Images** list. The previous and next
+day are the neighbouring images in the same folder whose file names have the same
+colony number. A folder with one image per colony, such as `start_of_ramp_images`,
+therefore has no neighbouring days.
+
+**Ramp days only** (beside the image filter, also **View > Ramp Days Only**, on by
+default) lists only each colony's ramp-day composite. For the 2021 composites that is 45
+images, one per colony, so **A** and **D** step from colony to colony. The ramp day of
+each colony comes from the ramp tables (`ramp_metadata.csv`, see
+[This day's recordings](#this-days-recordings)), and single frames such as those in
+`start_of_ramp_images` are not composites. The banner says whether the image is its
+colony's ramp day, or gives the ramp date. Without ramp tables every image is listed.
+An image opened with **File > Open Image...** on another day turns the switch off.
+Turning it on moves away from an image that is not a ramp day.
+
+Note that a ramp-day composite is the median of the whole day: about 38% of its
+frames are from the ramp (start to stop), and about half are from before it. The
+composite timelapse shows each frame's phase.
+
+- **Beside the image** (above the image, or **View > Beside the Image**) shows nothing,
+  the previous day, the next day, both days, or **this day's recordings** (below),
+  read-only next to the image being edited. Each view has its own **Shapes** switch.
+  **View > Keep Side Views in Step** zooms and scrolls them with the main view.
+- An image without labels starts with a copy of the previous day's shapes (**File >
+  Start Unlabelled Days From the Day Before**, Ctrl+P). LabelNests did the same. The copy
+  is not saved until you save, and leaving the image asks first.
+- Leaving an image with unsaved changes asks whether to save, unless **File > Save
+  Automatically** is on.
+
+## This day's recordings
+
+A 2021 composite is the per-pixel median of one frame from each video recorded that
+day: the halfway frame, frame 37 of 75. It shows what stayed put through the day, so a
+cell covered by bees all day, or a pot that changed during the day, can look different
+from any moment of it. To check, choose **This day's recordings** beside the image. It
+shows the composite's own frames as a timelapse and a few of the day's videos; on the
+ramp day, one video in each ramp phase.
+
+### Composite timelapse
+
+**Composite timelapse** plays the frames the composite was made from, one per
+recording, through the day (717 for colony 12 on its ramp day). Each frame is labelled
+with its time and, on the ramp day, its ramp phase and ambient temperature. Its list
+plays the whole day or one ramp phase only. The slider moves through the frames, and
+the fps box sets the speed (8 frames per second by default; read from the drive on the
+coordinator's computer it played at 7.7 of 8). Frames play at a quarter of full size and show at full size when paused.
+
+### Videos by ramp phase
+
+**Recordings** sets how many videos to show (0–6, 4 by default). On the ramp day they
+start one per phase, at the middle recording of each:
+
+| Phase | Ramp segment | Ambient temperature |
+| --- | --- | --- |
+| Upper cooling | cooling: ramp start to coldest | 18–28 °C |
+| Lower cooling | cooling | 8–18 °C |
+| Lower recovery | recovery: coldest to the return to 27 °C | 8–18 °C |
+| Upper recovery | recovery | 18–28 °C |
+
+Each range includes its lower bound. A recording's phase comes from the 2021 analysis
+tables (`analysis/outputs/data/ramp_metadata.csv` and `temperature_minutes.csv.gz`,
+probe 2 for ambient). It is computed the way the analysis computes `ramp_phase` and
+`ambient_temp_c`. On 2026-12-02 this matched the analysis for all 30,571 of its
+videos, and it also covers the recordings without tracking data. Recovery is the
+analysis's `return_to_baseline`.
+
+Each video view has two lists, and every choice in them can be changed:
+
+- The **phase** list holds **Any time** and the four phases, with how many recordings
+  each has that day. Phases without recordings are greyed out.
+- The **recording** list shows that phase's recordings by time and temperature. The
+  ‹ and › buttons step to the one before or after.
+- Off the ramp day, and when there are more views than phases, the views start
+  spread evenly through the day.
+
+The status line gives the counts per phase, or says why there are none:
+
+- Colonies 13, 14 and 22 had a flagged ambient probe without temperatures, so they
+  have no phases. Colony 28's probe was flagged too: it has cooling, but its recovery
+  is not separated from heating.
+- Colony 1's recordings on its ramp day stop at 11:56 and resume at 19:38, after the
+  peak, so it has upper cooling only.
+
+Each video opens at the frame it gave the composite, marked **(composite)**, and
+**Composite** returns there. The slider steps through the frames. **Play** plays one
+video, and **Play All** plays every video and the timelapse. Videos play at the 2021
+recording rate, about 4.3 frames per second; change it in the fps box. Videos load in
+the background. While playing they are decoded at half size, and at full size when
+paused.
+
+### Folders
+
+The map being edited is drawn over every view, so shapes can be checked against the
+live nest. Untick **Shapes** to see a frame alone. **Folders** (also in **View**) sets
+where the three sources are; until you choose, they are found by themselves:
+
+- **Recordings Folder...**: the videos, such as
+  `/media/august/Expansion/Spring_2021_low_elevation`, found on a connected drive.
+- **Composite Frames Folder...**: the frames, such as
+  `/media/august/2648c11d-6dd8-4009-b5d1-6a394fc13634/2021 Data Nest Images`.
+- **Ramp Tables Folder...**: the analysis data folder, found by looking for
+  `analysis/outputs/data` beside or above the composites.
+
+Folders named for the day (for `col_12-2021-06-12-nest_image.png`, a folder
+`col_12-2021-06-12`) are found up to five folders down. If a chosen folder's drive is
+not connected, the status line says so.
+
+## Composites of part of a day
+
+A composite can be remade from only some of its day's frames. The first such part is
+cooling and recovery, the analysis's `cooling` and `return_to_baseline`: ramp start to
+the return to 27 °C. Its composite sits beside the whole-day one, named
+`col_12-2021-06-12-cooling_recovery-nest_image.png`.
+
+- It is made the way the 2021 composites were made
+  (`generate_nest_images_lite_2021_dataset.py`). Each halfway frame is converted to
+  grey, the per-pixel median is taken, and it is rounded to the nearest level, ties to
+  even. Remade from all its 717 frames this way, colony 12's whole-day composite
+  matched the stored one on every pixel.
+- `core/nest_composites.py` makes them (`make_part_composite`). Each one is logged in
+  the project's `derived_composites.csv`: frames used, first and last frame time,
+  frames folder, method and when.
+- It is not an image to label. The colony-day keeps one set of labels, saved with the
+  whole-day composite (its `.json`, CSV and annotated image), and either composite can
+  be shown behind them. **Background** above the image being edited chooses: **Whole
+  day** or **Cooling and recovery**. **B** (or **View > Switch Background**) switches
+  between them.
+- Switching changes only what is shown: the labels, saving and the unsaved-changes
+  state stay as they are. The choice is kept from day to day. A day whose cooling and
+  recovery composite has not been made shows its whole-day composite, and **Background**
+  says so.
+- The **Composite timelapse** follows the background. It shows **Cooling and recovery**
+  frames behind the cooling-and-recovery composite and **Whole day** behind the
+  whole-day one. Its list still offers both, and single ramp phases, at any time.
+
+On 2026-12-02 cooling-and-recovery composites were made in `2021_vosnesenskii` for 41
+colonies, from 167 to 202 frames each, about 30 seconds per colony. Colony 1 has only 18,
+because its ramp-day recordings stop at 11:56. Colonies 13, 14, 22 and 28 have none:
+their flagged ambient probe leaves recovery unseparated from heating.
+
+## Drawing and editing
+
+The tools are those of LabelMe: polygon (Ctrl+N or N), rectangle (Ctrl+R or R), circle
+(C), line (L), point (P) and line strip. **Edit Shapes** is Ctrl+J or Esc.
+
+- **Circle**: click the centre, then the edge, or drag from the centre to the edge.
+- **Polygon**: click the corners. Click the first corner, double-click or press Enter
+  to close the shape. Backspace or Ctrl+Z removes the last corner. Esc cancels.
+- After each shape, the label dialog asks for a label, group ID and description. Its
+  label field completes from the start of a label. If you turn off **Edit > Ask for a
+  Label After Each Shape**, new shapes take the label selected in the **Labels** panel,
+  which is quicker for marking many cells.
+
+In edit mode:
+
+- Drag a circle, point or line to move it. Drag a circle's edge, or its edge handle, to
+  resize it, and its centre handle to move it.
+- Click a polygon or rectangle to select it, then drag it to move it. Dragging inside
+  one that is not selected pans the view instead, so the nest or arena outline is not
+  moved by accident. Dragging empty image also pans.
+- A click picks the smallest shape under the cursor, so a cell inside the nest outline
+  wins over the outline.
+- Drag a vertex to move it. Double-click an outline, or press Ctrl+Shift+P, to add a
+  vertex there. Backspace removes the vertex under the cursor.
+- Shift- or Ctrl-click adds a shape to the selection, or removes it. Arrow keys move
+  the selection by 1 px (Shift: 10 px).
+- **Edit Label** (Ctrl+E, or double-click a shape or its row in **Shapes**) changes the
+  label, group ID and description of every selected shape. A group ID left as "several
+  values" keeps each shape's own.
+- **Duplicate** (Ctrl+D), **Copy** and **Paste** (Ctrl+C/V, also between days), **Delete**,
+  **Select All** (Ctrl+A), **Undo** (Ctrl+Z) and **Redo** (Ctrl+Shift+Z or Ctrl+Y). Undo
+  keeps the last 100 changes to the image.
+
+Ctrl+wheel zooms at the cursor. Ctrl++ and Ctrl+- zoom, Ctrl+0 shows the original size,
+Ctrl+F fits the window and Ctrl+Shift+F fits the width. The tick boxes in **Labels** and
+**Shapes** hide labels or single shapes. The **Shapes** box above the image being
+edited (also **View > Show Shapes**, Ctrl+H) hides every shape on it, to see the
+composite alone. **View > Fill Shapes** and **Brightness and Contrast...** change only
+the display. F1 lists every shortcut.
+
+## Differences from LabelNests and LabelMe
+
+- Shapes are edited in this window. LabelMe is neither needed nor launched. LabelMe's
+  **Save As** and flags panel are not included.
+- A day copied from the day before stays unsaved until you save. LabelNests wrote the
+  copied JSON to disk as soon as it opened LabelMe.
+- Dragging inside a polygon that is not selected pans instead of moving it.
+- Previous versions of JSON and CSV files are kept in `.nest_map_history/`.
+- For calibration labels, load `labelmerc_calibration` with **Load Labels File...** and
+  use the line tool.
+- The nest maps are not linked to annotation projects or brood masks.
