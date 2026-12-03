@@ -376,7 +376,18 @@ their masks back by them does not raise IoU. The fine-tuned models trained on
 validation frames, so they only test the fix and are not for use.
 
 Full-size scoring takes about 7 seconds instead of 2 for the 40 validation
-frames on the NVIDIA computer; it has not been timed on a Mac. A run resumed from a
+frames on the NVIDIA computer.
+
+On a Mac the scoring runs on the CPU, not the Apple GPU. When it first ran on
+the Apple GPU, a Start From nov305 run at 1920 with batch 12, which had used
+60-65 GB on the 96 GB Mac with the old validation, stopped with "MPS backend out
+of memory (MPS allocated: 49.62 GB, other allocations: 27.98 GB, max allowed:
+77.76 GB)". The scoring's arrays change shape with every frame, and PyTorch on
+an Apple GPU keeps memory for each new shape, outside its own count. That is
+the likely cause; it was not measured on the Mac. On the NVIDIA computer,
+scoring on the CPU gave identical scores in the same time (6.1 seconds against
+6.6 for the 40 frames) and added 0.1 GB of CPU memory. The Mac's GPU work in
+training and validation is now the same as before full-size scoring. A run resumed from a
 checkpoint saved before this change compares new full-size fitness with a
 best fitness scored the old way, so its `best.pt` may not update until the new
 scores pass the old best.

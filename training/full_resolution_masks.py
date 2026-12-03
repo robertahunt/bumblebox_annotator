@@ -11,6 +11,8 @@ detection's coefficients, sampled bilinearly at each frame pixel inside the dete
 the result is above zero (probability 0.5). It is then compared with the annotated mask at the frame's size.
 Only the pixels inside each box are computed, so a frame with 300 detections costs a few small arrays rather
 than 300 full frames.
+
+On an NVIDIA card this runs on the card; anywhere else it runs on the CPU (see scoring_device).
 """
 
 import json
@@ -21,6 +23,18 @@ from scipy import ndimage
 
 # Frame pixels handled at once while drawing predicted masks; bounds the memory a chunk of detections uses.
 PIXEL_BUDGET = 4_000_000
+
+
+def scoring_device(device):
+    """Where to draw and compare the masks: on an NVIDIA card if the model is on one, otherwise on the CPU.
+
+    The arrays here change shape with every frame and every group of detections. PyTorch on an Apple GPU keeps
+    memory for each new shape it meets, outside its own count ("other allocations" in its out-of-memory error),
+    and on a 96 GB Mac a 1920 training run that had used 60-65 GB ran out of memory once this scoring ran on the
+    Apple GPU. The CPU keeps no such memory, and the shapes cost nothing extra on an NVIDIA card.
+    """
+    device = torch.device(device)
+    return device if device.type == 'cuda' else torch.device('cpu')
 
 
 class FrameMasks:

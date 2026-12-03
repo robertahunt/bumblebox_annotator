@@ -22,7 +22,7 @@ from ultralytics.utils import ops
 from ultralytics.utils.torch_utils import unwrap_model
 
 from core.coco_masks import encode_mask, segmentation_rle
-from training.full_resolution_masks import FrameMasks, mask_iou_at_frame_size
+from training.full_resolution_masks import FrameMasks, mask_iou_at_frame_size, scoring_device
 from training.precision import PrecisionSegmentationTrainer, PrecisionSegmentationValidator, require_finite
 
 
@@ -302,10 +302,11 @@ class RasterSegmentationValidator(PrecisionSegmentationValidator):
         if frame.shape != tuple(int(v) for v in batch['ori_shape']):
             raise ValueError(f"Raster label/image shape mismatch: {batch['im_file']}")
         proto = self.protos[batch['image']]
-        layers, areas = frame.targets(batch['instance_index'], proto.device)
-        iou = mask_iou_at_frame_size(proto, preds['coefficients'], preds['bboxes'], layers, areas,
-                                     batch['ratio_pad'], batch['imgsz'])
-        tp['tp_m'] = self.match_predictions(preds['cls'], batch['cls'], iou).cpu().numpy()
+        device = scoring_device(proto.device)  # the CPU on a Mac: see scoring_device
+        layers, areas = frame.targets(batch['instance_index'], device)
+        iou = mask_iou_at_frame_size(proto.to(device), preds['coefficients'].to(device),
+                                     preds['bboxes'].to(device), layers, areas, batch['ratio_pad'], batch['imgsz'])
+        tp['tp_m'] = self.match_predictions(preds['cls'], batch['cls'], iou.to(proto.device)).cpu().numpy()
         return tp
 
 

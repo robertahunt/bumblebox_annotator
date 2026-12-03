@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from training.full_resolution_masks import FrameMasks, mask_iou_at_frame_size
+from training.full_resolution_masks import FrameMasks, mask_iou_at_frame_size, scoring_device
 from training.raster_masks import mask_record, write_mask_labels
 
 
@@ -108,6 +108,12 @@ class FullResolutionMaskTests(unittest.TestCase):
         layers, areas = frame.targets([4, 1], 'cpu')
         self.assertEqual(areas.tolist(), [masks[4].sum(), masks[1].sum()])
         self.assertTrue(np.array_equal((layers == 1).any(0).numpy(), masks[4].astype(bool)))
+
+    def test_masks_are_scored_on_an_nvidia_card_or_the_cpu_never_an_apple_gpu(self):
+        self.assertEqual(scoring_device(torch.device('cuda', 0)), torch.device('cuda', 0))
+        self.assertEqual(scoring_device('mps'), torch.device('cpu'))
+        self.assertEqual(scoring_device(torch.device('mps', 0)), torch.device('cpu'))
+        self.assertEqual(scoring_device('cpu'), torch.device('cpu'))
 
     def test_no_detections_or_no_targets(self):
         frame = self.frame((40, 40), blobs((40, 40), 3, seed=5))
