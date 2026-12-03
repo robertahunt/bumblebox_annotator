@@ -17,10 +17,13 @@ from scipy import ndimage
 from ultralytics.data.augment import RandomHSV
 from ultralytics.data.base import BaseDataset
 from ultralytics.data.dataset import YOLODataset
+from ultralytics.models.yolo.detect import DetectionValidator
+from ultralytics.utils import ops
 from ultralytics.utils.torch_utils import unwrap_model
 
 from core.coco_masks import encode_mask, segmentation_rle
-from training.precision import PrecisionSegmentationTrainer, PrecisionSegmentationValidator
+from training.full_resolution_masks import FrameMasks, mask_iou_at_frame_size
+from training.precision import PrecisionSegmentationTrainer, PrecisionSegmentationValidator, require_finite
 
 
 MASK_FORMAT = 'bumblebox-coco-rle-v1'
@@ -52,14 +55,41 @@ def raster_training_options():
                 multi_scale=False)
 
 
+def grid_mask(layer, label, rows, cols, ratio, grid_shape):
+    """One instance's mask on the model's mask grid: a cell is inside when at least half of its pixels are.
+
+    layer: a label image at the network input's size; label: this instance's number in it; rows, cols: the
+    instance's box (slices); ratio: input pixels per grid cell (mask_ratio).
+
+    Cell (r, c) stands for input pixels [ratio * r, ratio * (r + 1)) x [ratio * c, ratio * (c + 1)); the model's
+    masks are drawn back to full size that way, so these targets sit on the annotation. Taking each block's
+    top-left pixel instead (cv2.INTER_NEAREST) put the targets 1.5 input pixels down and to the right, and
+    models trained on them drew every mask that much off.
+    """
+    grid_h, grid_w = grid_shape
+    top, left = rows.start // ratio, cols.start // ratio
+    bottom, right = min(-(-rows.stop // ratio), grid_h), min(-(-cols.stop // ratio), grid_w)
+    target = np.zeros(grid_shape, np.uint8)
+    if bottom > top and right > left:
+        block = layer[top * ratio:bottom * ratio, left * ratio:right * ratio] == label
+        covered = block.reshape(bottom - top, ratio, right - left, ratio).sum(axis=(1, 3))
+        target[top:bottom, left:right] = 2 * covered >= ratio * ratio
+    return target
+
+
+def label_sidecar(image_path):
+    """The label file of an exported frame: images/<split>/<name>.jpg -> labels/<split>/<name>.json."""
+    image = Path(image_path)
+    return image.parent.parent.parent / 'labels' / image.parent.name / f'{image.stem}.json'
+
+
 class RasterMaskDataset(BaseDataset):
     collate_fn = staticmethod(YOLODataset.collate_fn)
 
     def get_labels(self):
         labels = []
         for image_path in self.im_files:
-            image = Path(image_path)
-            sidecar = image.parent.parent.parent / 'labels' / image.parent.name / f'{image.stem}.json'
+            sidecar = label_sidecar(image_path)
             with sidecar.open() as stream:
                 record = json.load(stream)
             if record.get('format') != MASK_FORMAT:
@@ -141,7 +171,9 @@ class RasterMaskDataset(BaseDataset):
         if tuple(record['shape']) != tuple(label['ori_shape']):
             raise ValueError(f"Raster label/image shape mismatch: {label['im_file']}")
         layers, counts, places = self._instance_layers(record)
-        layers = [cv2.resize(layer, (w, h), interpolation=cv2.INTER_NEAREST) for layer in layers]
+        # Each resized pixel takes the label under its centre, as the image's own resize samples. Plain
+        # INTER_NEAREST takes the pixel at its top-left corner, moving labels half a pixel down and right.
+        layers = [cv2.resize(layer, (w, h), interpolation=cv2.INTER_NEAREST_EXACT) for layer in layers]
         classes = [0 if self.single_cls else instance['cls'] for instance in record['instances']]
 
         target_h, target_w = label.get('rect_shape', (self.imgsz, self.imgsz))
@@ -171,21 +203,21 @@ class RasterMaskDataset(BaseDataset):
         # instance, irrespective of how many disconnected regions it contains.
         h, w = image.shape[:2]
         mh, mw = h // self.mask_ratio, w // self.mask_ratio
-        extents, reduced = [], []
+        extents = []
         for layer, count in zip(layers, counts):
             if layer.max(initial=0) > count:
                 raise ValueError('Raster augmentation produced non-binary instance labels')
             extents.append(ndimage.find_objects(layer, max_label=count))  # each label's exact box
-            reduced.append(cv2.resize(layer, (mw, mh), interpolation=cv2.INTER_NEAREST))
-        boxes, kept_classes, targets = [], [], []
-        for class_id, place in zip(classes, places):
+        boxes, kept_classes, targets, kept = [], [], [], []
+        for number, (class_id, place) in enumerate(zip(classes, places)):
             found = extents[place[0]][place[1] - 1] if place else None
             if found is None:
                 continue  # an empty mask, or one moved out of the frame
             (y1, y2), (x1, x2) = ((part.start, part.stop) for part in found)
             boxes.append([(x1 + x2) / (2 * w), (y1 + y2) / (2 * h), (x2 - x1) / w, (y2 - y1) / h])
             kept_classes.append(class_id)
-            targets.append((reduced[place[0]] == place[1]).astype(np.uint8))
+            targets.append(grid_mask(layers[place[0]], place[1], *found, self.mask_ratio, (mh, mw)))
+            kept.append(number)
         mask_array = np.stack(targets) if targets else np.zeros((0, mh, mw), dtype=np.uint8)
         sem_mask = np.zeros((mh, mw), dtype=np.int64)
         for class_id, mask in zip(kept_classes, mask_array):
@@ -198,6 +230,8 @@ class RasterMaskDataset(BaseDataset):
             batch_idx=torch.zeros(len(boxes)), im_file=label['im_file'],
             ori_shape=label['ori_shape'], resized_shape=(h, w),
             ratio_pad=(label['ratio_pad'], (left, top)),
+            # Which label-file instance each target is, so validation can find its mask at full size.
+            instance_index=torch.tensor(kept, dtype=torch.long),
         )
 
     def close_mosaic(self, hyp):
@@ -216,8 +250,63 @@ def build_raster_dataset(args, img_path, batch, data, mode, stride=32):
 
 
 class RasterSegmentationValidator(PrecisionSegmentationValidator):
+    """Scores masks at each frame's own size (training/full_resolution_masks.py); boxes as Ultralytics does.
+
+    Mask precision, recall and mAP, and so the fitness that chooses best.pt, come from comparing each predicted
+    mask, drawn as Run on Current Frame draws it, with the annotated mask at the frame's size, instead of on
+    Ultralytics' prototype grid a quarter of the network input across.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.frame_masks = {}  # label file -> FrameMasks, read once per run
+
     def build_dataset(self, img_path, mode='val', batch=None):
         return build_raster_dataset(self.args, img_path, batch, self.data, mode, self.stride)
+
+    def postprocess(self, preds):
+        # As SegmentationValidator.postprocess (8.4.16), keeping the batch's prototypes and each detection's mask
+        # coefficients. The prototypes stay off the detections: Ultralytics' confusion matrix filters every
+        # entry of a detection dict detection by detection.
+        require_finite(preds, 'validation predictions')
+        proto = preds[0][1] if isinstance(preds[0], tuple) else preds[1]
+        self.protos = proto
+        outputs = DetectionValidator.postprocess(self, preds[0])
+        imgsz = [4 * x for x in proto.shape[2:]]
+        for index, pred in enumerate(outputs):
+            coefficients = pred.pop('extra')
+            pred['coefficients'] = coefficients
+            # Prototype-grid masks are still made for Ultralytics' plots.
+            pred['masks'] = (self.process(proto[index], coefficients, pred['bboxes'], shape=imgsz)
+                             if coefficients.shape[0] else
+                             torch.zeros((0, *(imgsz if self.process is ops.process_mask_native
+                                               else proto.shape[2:])),
+                                         dtype=torch.uint8, device=pred['bboxes'].device))
+        return outputs
+
+    def _prepare_batch(self, si, batch):
+        prepared = super()._prepare_batch(si, batch)
+        prepared['instance_index'] = batch['instance_index'][si]
+        prepared['image'] = si  # which of self.protos belongs to this image
+        return prepared
+
+    def _process_batch(self, preds, batch):
+        tp = DetectionValidator._process_batch(self, preds, batch)
+        if batch['cls'].shape[0] == 0 or preds['cls'].shape[0] == 0:
+            tp['tp_m'] = np.zeros((preds['cls'].shape[0], self.niou), dtype=bool)
+            return tp
+        sidecar = str(label_sidecar(batch['im_file']))
+        if sidecar not in self.frame_masks:
+            self.frame_masks[sidecar] = FrameMasks.read(sidecar)
+        frame = self.frame_masks[sidecar]
+        if frame.shape != tuple(int(v) for v in batch['ori_shape']):
+            raise ValueError(f"Raster label/image shape mismatch: {batch['im_file']}")
+        proto = self.protos[batch['image']]
+        layers, areas = frame.targets(batch['instance_index'], proto.device)
+        iou = mask_iou_at_frame_size(proto, preds['coefficients'], preds['bboxes'], layers, areas,
+                                     batch['ratio_pad'], batch['imgsz'])
+        tp['tp_m'] = self.match_predictions(preds['cls'], batch['cls'], iou).cpu().numpy()
+        return tp
 
 
 class RasterSegmentationTrainer(PrecisionSegmentationTrainer):

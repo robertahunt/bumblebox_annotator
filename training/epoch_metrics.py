@@ -34,8 +34,9 @@ def recall_at_confidence(metric, confidence=APP_CONFIDENCE):
 def epoch_report(trainer):
     """Losses, validation scores and fitness of the epoch that just ended, as {name: float}.
 
-    'fitness' is what Ultralytics ranks epochs by (box plus mask mAP50-95 for segmentation); the epoch where it
-    equals 'best_fitness' is the one saved as best.pt. 'patience' is the early-stopping limit in epochs.
+    'fitness' is what Ultralytics ranks epochs by (box plus mask mAP50-95 for segmentation; the raster trainer
+    scores masks at each frame's own size); the epoch where it equals 'best_fitness' is the one saved as best.pt.
+    'patience' is the early-stopping limit in epochs.
     """
     report = {}
     tloss = getattr(trainer, 'tloss', None)

@@ -106,7 +106,8 @@ def test_the_window_plots_every_value_lists_bests_and_marks_the_saved_model(app)
     titles = [axis.get_title() for axis in dialog.figure.axes]
     assert titles == ['Box loss', 'Mask loss', 'Class (confidence) loss', 'Box edge (DFL) loss',
                       'Box mAP (validation)', 'Box precision and recall (validation)',
-                      'Mask mAP (validation)', 'Mask precision and recall (validation)']
+                      'Mask mAP (validation, full-size masks)',
+                      'Mask precision and recall (validation, full-size masks)']
     box_scores = dialog.figure.axes[5]
     assert [line.get_label() for line in box_scores.get_lines()][:3] == ['Precision', 'Recall', 'Recall at conf 0.5']
     assert list(box_scores.get_lines()[0].get_xdata()) == [1, 2, 3]

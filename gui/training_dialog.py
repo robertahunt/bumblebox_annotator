@@ -39,12 +39,12 @@ def _loss_panel(title, name):
                                  Line(f'val/{name}', VALIDATION, f'{title}, validation')), 'loss')
 
 
-def _score_panels(kind, word):
+def _score_panels(kind, word, how=''):
     return (
-        Panel(f'{word} mAP (validation)', 'mAP', (
+        Panel(f'{word} mAP (validation{how})', 'mAP', (
             Line(f'metrics/mAP50({kind})', 'mAP50', f'{word} mAP50'),
             Line(f'metrics/mAP50-95({kind})', 'mAP50-95', f'{word} mAP50-95')), word),
-        Panel(f'{word} precision and recall (validation)', 'Share', (
+        Panel(f'{word} precision and recall (validation{how})', 'Share', (
             Line(f'metrics/precision({kind})', 'Precision', f'{word} precision'),
             Line(f'metrics/recall({kind})', 'Recall', f'{word} recall'),
             Line(recall_at_confidence_key(kind), f'Recall {AT_APP_CONFIDENCE}', f'{word} recall {AT_APP_CONFIDENCE}')), word),
@@ -58,7 +58,8 @@ PANELS = (
     _loss_panel('Class (confidence) loss', 'cls_loss'),
     _loss_panel('Box edge (DFL) loss', 'dfl_loss'),
     *_score_panels('B', 'Box'),
-    *_score_panels('M', 'Mask'),
+    # Masks are scored at each frame's own size (training/full_resolution_masks.py), not on Ultralytics' grid
+    *_score_panels('M', 'Mask', ', full-size masks'),
     # Names the other trainings send
     Panel('Loss', 'Loss', (Line('train_loss', TRAINING, 'Loss, training'),
                            Line('val_loss', VALIDATION, 'Loss, validation')), None),

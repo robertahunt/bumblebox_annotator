@@ -305,6 +305,82 @@ memory, so it carries the same handicap. Until a better model exists, the June m
 (`models/bee_segmentation_june23`) finds the most bees; run it with
 **Current-frame input** on **Model default**.
 
+#### Mask scores at full size (December 2026)
+
+The training window's mask scores (mask precision, recall, mAP50 and
+mAP50-95, and through mAP50-95 the fitness that picks `best.pt`) are now
+computed at each frame's own size. Each predicted mask is drawn the way **Run
+on Current Frame** draws it and compared with the annotated mask, pixel for
+pixel (`training/full_resolution_masks.py`). Box scores are unchanged.
+
+Ultralytics' own validator compares masks on the grid of the model's mask
+prototypes, a quarter of the network input across: 488 x 368 cells for a
+1920-pixel run on 4056 x 3040 frames, each about 8 frame pixels wide. It does
+this because the masks are predicted at that size and training already shrinks
+the annotations to it for the mask loss, so it saves upsampling every mask.
+The cost is that outlines a few pixels apart look the same.
+
+Worse, until 3 December 2026 the exact-mask trainer shrank each annotation to
+that grid by taking the top-left pixel of every 4 x 4 block
+(`cv2.INTER_NEAREST`), not the block as a whole, and resized annotations to the
+network input the same way. Together these put the grid annotations about 2
+input pixels down and to the right of the real ones (about 4 frame pixels at
+1920). Models trained on them learned masks shifted the same way, and the
+quarter-grid validator compared those masks with the same shifted annotations,
+so it rewarded the shift. Measured on the 25 Nov validation frames at **Run on
+Current Frame** settings, the centre of each matched bee's mask minus the
+annotated centre:
+
+| Model | Shift right | Shift down | Mean IoU | Moved back by the mean shift |
+|---|---|---|---|---|
+| nov305 (1920, exact masks) | +2.7 px | +2.3 px | 0.835 | 0.864 |
+| November (3072, exact masks) | +1.0 px | +3.5 px | 0.832 | 0.856 |
+| June (1920, polygon masks) | −1.5 px | −0.3 px | 0.856 | 0.852 |
+
+The training validator scored both ways on the same frames (40 frames, 846
+bees):
+
+| Mask scores | nov305 | June |
+|---|---|---|
+| mAP50-95, quarter grid (as before) | **0.753** | 0.622 |
+| mAP50-95, full size (now) | 0.681 | **0.713** |
+| mAP75, full size | 0.870 | 0.856 |
+
+On a frame neither model has seen (colony 15's evaluation frame, annotated by
+hand in November, 23 bees), the quarter grid put 35% of nov305's bees at IoU
+0.9 or more against 0% of June's. At full size it is 4% against 26%.
+
+The trainer now resizes annotations by the label under each pixel's centre
+(`cv2.INTER_NEAREST_EXACT`), and marks a grid cell as inside a bee when at least
+half of its pixels are (`grid_mask` in `training/raster_masks.py`). The grid
+annotations then sit on the real ones. A test checks this on average
+(`scripts/test_raster_mask_preparation.py`); the old sampling fails it by about
+2 input pixels. Models trained before the fix (nov305, November, the Mac runs)
+keep their shift until they are trained again; the June model was trained from
+polygons and never had it.
+
+A check of the fix on the NVIDIA computer used nov305, fine-tuned at 1920 on 20
+of the 25 Nov validation frames and measured on the other 20 (395 bees):
+
+| | Mask centre minus annotation | Mean IoU | IoU 0.9 or more |
+|---|---|---|---|
+| nov305 as saved | +2.8, +2.5 px | 0.835 | 11% |
+| 30 more epochs, old targets | +2.5, +2.4 px | 0.835 | 13% |
+| 10 more epochs, fixed targets | −1.1, −1.1 px | 0.861 | 38% |
+| 30 more epochs, fixed targets | −1.3, −1.8 px | 0.861 | 35% |
+| June | −1.8, −0.7 px | 0.853 | 33% |
+
+Ten epochs with the fixed targets were enough to undo the shift. The small
+negative offsets left for June and the fixed model are not a shift: moving
+their masks back by them does not raise IoU. The fine-tuned models trained on
+validation frames, so they only test the fix and are not for use.
+
+Full-size scoring takes about 7 seconds instead of 2 for the 40 validation
+frames on the NVIDIA computer; it has not been timed on a Mac. A run resumed from a
+checkpoint saved before this change compares new full-size fitness with a
+best fitness scored the old way, so its `best.pt` may not update until the new
+scores pass the old best.
+
 ## 4. Install Application Dependencies
 
 ```bash

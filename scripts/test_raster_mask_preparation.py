@@ -25,7 +25,9 @@ from training.raster_masks import RasterMaskDataset, mask_record, raster_trainin
 
 
 def reference_format_sample(dataset, label):
-    """training/raster_masks.py _format_sample as of commit 7678525, verbatim apart from `self`."""
+    """training/raster_masks.py _format_sample as of commit 7678525, one mask at a time, apart from `self` and
+    the centred sampling of December 2026: labels resized with INTER_NEAREST_EXACT, and a grid cell inside
+    when at least half of its pixels are (it was INTER_NEAREST both times, which shifted targets)."""
     image = label['img']
     h, w = image.shape[:2]
     with open(label['mask_sidecar']) as stream:
@@ -36,7 +38,7 @@ def reference_format_sample(dataset, label):
     classes = []
     for instance in record['instances']:
         mask = decode_segmentation(instance['segmentation'], *record['shape'])
-        masks.append(cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST))
+        masks.append(cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST_EXACT))
         classes.append(0 if dataset.single_cls else instance['cls'])
 
     target_h, target_w = label.get('rect_shape', (dataset.imgsz, dataset.imgsz))
@@ -71,7 +73,9 @@ def reference_format_sample(dataset, label):
         x1, y1, x2, y2 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
         boxes.append([(x1 + x2) / (2 * w), (y1 + y2) / (2 * h), (x2 - x1) / w, (y2 - y1) / h])
         kept_classes.append(class_id)
-        targets.append(cv2.resize(mask, (mw, mh), interpolation=cv2.INTER_NEAREST))
+        ratio = dataset.mask_ratio
+        covered = mask[:mh * ratio, :mw * ratio].reshape(mh, ratio, mw, ratio).sum(axis=(1, 3))
+        targets.append((2 * covered >= ratio * ratio).astype(np.uint8))
     mask_array = np.stack(targets) if targets else np.zeros((0, mh, mw), dtype=np.uint8)
     sem_mask = np.zeros((mh, mw), dtype=np.int64)
     for class_id, mask in zip(kept_classes, mask_array):
@@ -160,6 +164,15 @@ class RasterPreparationTests(unittest.TestCase):
                             transform.set_random_seed(seed)
                     outputs.append(function(deepcopy(label)))
                 new, old = outputs
+                # Added since: which label-file instance each target is, for full-size mask scoring.
+                kept = new.pop('instance_index')
+                with open(label['mask_sidecar']) as stream:
+                    instances = json.load(stream)['instances']
+                self.assertEqual(kept.dtype, torch.long)
+                self.assertEqual(len(kept), len(old['cls']))
+                self.assertTrue(bool(torch.all(kept[1:] > kept[:-1])))
+                if not dataset.single_cls:
+                    self.assertEqual([instances[k]['cls'] for k in kept.tolist()], old['cls'].flatten().tolist())
                 self.assertEqual(set(new), set(old))
                 for key in old:
                     with self.subTest(frame=index, seed=seed, key=key):
@@ -253,6 +266,51 @@ class RasterPreparationTests(unittest.TestCase):
         self.assert_same(dataset, seeds=range(40))
         kept = {len(dataset._format_sample(dataset.get_image_and_label(0))['cls']) for _ in range(40)}
         self.assertTrue(kept & {1, 2}, 'the translation should sometimes push an instance out')
+
+    def test_grid_targets_sit_on_the_annotation(self):
+        """A target's cells, at the places the model's masks are drawn back to, centre on the annotated mask.
+
+        Taking each block's top-left pixel put them about two input pixels down and to the right, and every
+        model trained on them drew its masks that far off.
+        """
+        cases = [((303, 405), 192), ((97, 131), 320), ((450, 610), 320)]  # reduced, enlarged, reduced
+        for shape, imgsz in cases:
+            with self.subTest(shape=shape, imgsz=imgsz):
+                for path in (self.root / 'images/train').glob('*'):
+                    path.unlink()
+                masks = [m for m in crowded_frame(shape, count=80, seed=imgsz + shape[0]) if m.sum() > 150]
+                self.write(shape, masks, 'centred')
+                dataset = self.dataset(imgsz=imgsz, augment=False, rect=True)
+                label = dataset.get_image_and_label(0)
+                sample = dataset._format_sample(deepcopy(label))
+                (gain_h, gain_w), (left, top) = sample['ratio_pad']
+                ratio = dataset.mask_ratio
+                offsets = []
+                for target, number in zip(sample['masks'].numpy(), sample['instance_index'].tolist()):
+                    rows, cols = np.nonzero(masks[number])
+                    rows_t, cols_t = np.nonzero(target)
+                    if not len(rows_t):
+                        continue
+                    # Centres in continuous coordinates of the network input (pixel j spans [j, j + 1)).
+                    expected = ((rows.mean() + 0.5) * gain_h + top, (cols.mean() + 0.5) * gain_w + left)
+                    found = ((rows_t.mean() + 0.5) * ratio, (cols_t.mean() + 0.5) * ratio)
+                    offsets.append(np.subtract(found, expected))
+                offsets = np.array(offsets)
+                self.assertGreater(len(offsets), 20)
+                # Each target is off by its own rounding; on average they must sit on the annotations.
+                self.assertLess(np.abs(offsets.mean(0)).max(), 0.35, offsets.mean(0))
+
+    def test_grid_cell_is_inside_when_half_its_pixels_are(self):
+        from training.raster_masks import grid_mask
+        layer = np.zeros((16, 16), np.uint8)
+        layer[0:4, 0:2] = 3    # 8 of 16 pixels of cell (0, 0)
+        layer[4:8, 4:7] = 3    # 12 of 16 of cell (1, 1)
+        layer[8:9, 8:15] = 3   # 4 of 16 of cell (2, 2) and 3 of 16 of cell (2, 3)
+        layer[12:16, 12:16] = 5  # another instance
+        target = grid_mask(layer, 3, slice(0, 9), slice(0, 15), 4, (4, 4))
+        expected = np.zeros((4, 4), np.uint8)
+        expected[0, 0] = expected[1, 1] = 1
+        np.testing.assert_array_equal(target, expected)
 
     def test_mask_sampling_must_stay_nearest(self):
         # Linear sampling would blend neighbouring labels into a third, valid-looking label.

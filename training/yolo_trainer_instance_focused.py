@@ -267,7 +267,7 @@ class YOLOTrainingWorkerInstanceFocused(QThread):
                     
                     # Resize
                     resized_crop = cv2.resize(crop_img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-                    resized_mask = cv2.resize(cropped_mask, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+                    resized_mask = cv2.resize(cropped_mask, (new_w, new_h), interpolation=cv2.INTER_NEAREST_EXACT)  # label under each pixel centre, like the image
                     
                     # Create padded versions
                     final_crop = np.zeros((target_size, target_size, 3), dtype=np.uint8)
@@ -282,7 +282,7 @@ class YOLOTrainingWorkerInstanceFocused(QThread):
                 else:
                     # Square resize (may distort)
                     final_crop = cv2.resize(crop_img, (target_size, target_size), interpolation=cv2.INTER_LINEAR)
-                    final_mask = cv2.resize(cropped_mask, (target_size, target_size), interpolation=cv2.INTER_NEAREST)
+                    final_mask = cv2.resize(cropped_mask, (target_size, target_size), interpolation=cv2.INTER_NEAREST_EXACT)
                     
                 
                 instance = mask_record(final_mask)
