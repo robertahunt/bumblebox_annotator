@@ -86,9 +86,12 @@ class NestMapCanvas(QGraphicsView):
     contextMenuRequested = pyqtSignal(object)  # global position
     escapePressed = pyqtSignal()  # Esc with nothing being drawn
 
-    def __init__(self, parent=None, editable=True):
+    def __init__(self, parent=None, editable=True, shape_types=None):
         super().__init__(parent)
         self.editable = editable
+        # The shape types drawn and edited here, or None for all. Other shapes are drawn but cannot be picked,
+        # and the tools for them pan instead: the views of recordings take points only.
+        self.shape_types = shape_types
         self.setScene(QGraphicsScene(self))
         self.pixmap_item = QGraphicsPixmapItem()
         self.pixmap_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
@@ -225,6 +228,18 @@ class NestMapCanvas(QGraphicsView):
             return []
         return [i for i, shape in enumerate(self.shapes) if self.is_visible(i, shape)]
 
+    def draws(self, mode):
+        """Whether a drawing tool draws here (otherwise its clicks pan)."""
+        return self.editable and mode != 'edit' and (self.shape_types is None or mode in self.shape_types)
+
+    def _editable_shape(self, index):
+        return 0 <= index < len(self.shapes) and (self.shape_types is None
+                                                  or self.shapes[index].get('shape_type') in self.shape_types)
+
+    def _pickable_indices(self):
+        """The visible shapes that can be picked, moved and reshaped here."""
+        return [i for i in self._visible_indices() if self._editable_shape(i)]
+
     def _epsilon(self):
         return EPSILON / max(self.scale_factor(), 1e-6)
 
@@ -237,7 +252,7 @@ class NestMapCanvas(QGraphicsView):
     def vertex_at(self, pos):
         """(shape, vertex) of the handle under pos: selected shapes first, then the topmost."""
         epsilon = self._epsilon()
-        visible = self._visible_indices()
+        visible = self._pickable_indices()
         order = [i for i in self.selected if i in visible] + [i for i in reversed(visible) if i not in self.selected]
         for index in order:
             for vertex, point in enumerate(points_of(self.shapes[index])):
@@ -249,7 +264,7 @@ class NestMapCanvas(QGraphicsView):
         """The circle whose outline passes under pos (for resizing), closest first."""
         epsilon = self._epsilon()
         best = None
-        for index in self._visible_indices():
+        for index in self._pickable_indices():
             shape = self.shapes[index]
             if shape.get('shape_type') != 'circle' or len(shape.get('points', [])) < 2:
                 continue
@@ -262,7 +277,7 @@ class NestMapCanvas(QGraphicsView):
     def edge_at(self, pos, indices=None):
         """(shape, insert position, point) on a polygon or line strip outline under pos."""
         epsilon = self._epsilon()
-        for index in (indices if indices is not None else reversed(self._visible_indices())):
+        for index in (indices if indices is not None else reversed(self._pickable_indices())):
             shape = self.shapes[index]
             kind = shape.get('shape_type')
             if kind not in ('polygon', 'linestrip', 'line'):
@@ -289,7 +304,7 @@ class NestMapCanvas(QGraphicsView):
 
     def shape_at(self, pos):
         """The smallest visible shape under pos, so a cell inside the nest outline wins over it."""
-        hits = [i for i in self._visible_indices() if self._contains(self.shapes[i], pos)]
+        hits = [i for i in self._pickable_indices() if self._contains(self.shapes[i], pos)]
         return min(hits, key=lambda i: (shape_area(self.shapes[i]), -i)) if hits else None
 
     # ------------------------------------------------------------------------------- painting
@@ -396,7 +411,8 @@ class NestMapCanvas(QGraphicsView):
     def mousePressEvent(self, event):
         pos = self._scene_pos(event)
         self.setFocus()
-        if event.button() == Qt.MouseButton.MiddleButton or not self.editable or not self.image_size:
+        idle_tool = event.button() == Qt.MouseButton.LeftButton and self.mode != 'edit' and not self.draws(self.mode)
+        if event.button() == Qt.MouseButton.MiddleButton or not self.editable or not self.image_size or idle_tool:
             if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
                 self._start_pan(event)
             return
@@ -467,7 +483,8 @@ class NestMapCanvas(QGraphicsView):
         if hit in self.selected or kind in MOVE_ON_FIRST_DRAG:
             if hit not in self.selected:
                 self.select([hit])
-            self._drag = {'kind': 'move', 'last': pos, 'before': before, 'moved': False, 'indices': list(self.selected)}
+            indices = [i for i in self.selected if self._editable_shape(i)]
+            self._drag = {'kind': 'move', 'last': pos, 'before': before, 'moved': False, 'indices': indices}
         else:
             # An unselected polygon or rectangle: a click selects it, a drag pans.
             self._drag = {'kind': 'pick', 'index': hit, 'origin': event.position(),
@@ -591,10 +608,11 @@ class NestMapCanvas(QGraphicsView):
         return True
 
     def nudge(self, dx, dy):
-        if not self.selected:
+        indices = [i for i in self.selected if self._editable_shape(i)]
+        if not indices:
             return
         before = deepcopy(self.shapes)
-        self._move_selected(QPointF(dx, dy), self.selected)
+        self._move_selected(QPointF(dx, dy), indices)
         self.edited.emit(before)
         self.viewport().update()
 
@@ -615,7 +633,7 @@ class NestMapCanvas(QGraphicsView):
         self._update_cursor(pos)
 
     def _update_cursor(self, pos=None):
-        if self.mode != 'edit' and self.editable:
+        if self.draws(self.mode):
             self.viewport().setCursor(Qt.CursorShape.CrossCursor)
         elif self.hover is not None and self.hover[1] is not None:
             self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)

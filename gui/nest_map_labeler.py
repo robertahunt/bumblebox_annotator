@@ -35,6 +35,7 @@ from core.nest_maps import (SHAPE_TYPES, LabelSet, Saver, file_status, find_nest
                             read_nest_map, seeded_map_data, shape_type_for_label, shapes_signature,
                             write_folder_csvs)
 from core.nest_maps import EJECTED_LARVAE_BGR, colony_of, composite_part, part_composite
+from core.ejected_larvae import SEEN_KEY, TABLE_NAME, seen_details, seen_text
 from core.nest_composites import PART_LABELS, PARTS, part_frames
 from core.nest_videos import (RECORDING_FPS, DayFolders, Recording, composite_frame, day_frames, day_name,
                               day_recordings, find_frames_folder, find_recordings_folder, recording_time, spread)
@@ -327,15 +328,28 @@ class DayRecordings:
     def counts(self):
         return {phase.key: len(self.in_phase(phase.key)) for phase in PHASES}
 
+    def _ramp_details(self, path):
+        """The ramp phase and ambient temperature of a recording, when known."""
+        info = self.phases.get(path)
+        if info is None or info.analysis_phase is None:
+            return []
+        details = [info.phase.label.lower() if info.phase else info.analysis_phase.replace('_', ' ')]
+        if info.temperature is not None:
+            details.append(f'{info.temperature:.1f} \N{DEGREE SIGN}C')
+        return details
+
     def describe(self, path):
         """'13:00:01' plus the ramp phase and ambient temperature when known."""
-        text = recording_time(path)
+        return '  '.join([recording_time(path)] + self._ramp_details(path))
+
+    def seen(self, path, view, frame=None, frames=None):
+        """Where a point placed on this recording's frame was seen (core/ejected_larvae.py's seen_details):
+        the view, the recording's time, the frame of a recording and, on the ramp day, its ramp phase."""
         info = self.phases.get(path)
-        if info is not None and info.analysis_phase is not None:
-            text += f'  {info.phase.label.lower() if info.phase else info.analysis_phase.replace("_", " ")}'
-            if info.temperature is not None:
-                text += f'  {info.temperature:.1f} \N{DEGREE SIGN}C'
-        return text
+        ramp = {} if info is None or info.analysis_phase is None else dict(
+            analysis_phase=info.analysis_phase, phase=info.phase.key if info.phase else None,
+            ambient_c=info.temperature)
+        return seen_details(view, recording_time(path), frame=frame, frames=frames, **ramp)
 
 
 def _fill_phase_choice(combo, day, current, any_text):
@@ -414,11 +428,7 @@ class VideoPane(QWidget):
         self.composite_button.setToolTip('Go to the frame this recording gave the median composite (its halfway frame)')
         self.composite_button.clicked.connect(
             lambda: self.recording is not None and self.show_frame(composite_frame(self.recording.count)))
-        self.canvas = NestMapCanvas(editable=False)
-        self.canvas.color_for = labeler.color_for
-        self.canvas.is_visible = labeler._shape_visible
-        self.canvas.fill = labeler.fill_action.isChecked()
-        labeler._watch_view(self.canvas)
+        self.canvas = labeler._recording_canvas(self)
         for combo in (self.phase_choice, self.choice):
             _compact(combo)
         self.slider.setMinimumWidth(40)
@@ -550,6 +560,12 @@ class VideoPane(QWidget):
         self.frame_label.setText(f'frame {index + 1}/{count}{mark}')
         self.frame_label.setToolTip(self.frame_label.text())
 
+    def seen(self):
+        """Where a point placed on this view now was seen: the recording, its frame and its ramp phase."""
+        if self.recording is None or self.day is None:
+            return None
+        return self.day.seen(self.recording.path, 'recording', self.frame_index + 1, self.recording.count)
+
     def refresh_image(self):
         if self.recording is not None:
             self.show_frame(self.frame_index, reduced=self.timer.isActive())
@@ -596,6 +612,7 @@ class VideoPane(QWidget):
 TIMELAPSE_SCALE = 4  # timelapse frames play at a quarter of full size
 TIMELAPSE_AHEAD = 12  # frames decoded ahead while playing
 TIMELAPSE_CACHE = 96
+TIMELAPSE_FULL_CACHE = 8  # of them at full size: 37 MB each for the 4056 x 3040 frames of 2021
 
 
 def _decode_frame(path, reduced):
@@ -612,8 +629,12 @@ def _decode_frame(path, reduced):
 class TimelapsePane(QWidget):
     """The frames a median composite was made from, one per recording, played through the day.
 
-    Frames decode ahead in worker threads (about 0.14 s each at full size) and play at a quarter of full
-    size; a paused frame is shown at full size.
+    Frames decode ahead in worker threads (about 0.12 s each, and as long again to read from a USB drive) and
+    play at a quarter of full size; a paused frame is shown at full size.
+
+    Skipping (the slider, the step buttons) decodes one frame at a time, always the latest one asked for, and
+    shows each as it arrives. Queuing every frame the slider passed made a drag across the day show nothing
+    for 20 seconds or more (2026-12-05).
     """
 
     def __init__(self, labeler, parent=None):
@@ -622,7 +643,10 @@ class TimelapsePane(QWidget):
         self.day = None
         self.frames = []
         self.frame_index = 0
-        self._want = None  # (index, reduced) waiting to be shown
+        self._want = None  # (index, reduced) to end on, until it is shown
+        self._seeking = None  # (index, key, ask) being decoded for a skip, or None
+        self._asked = 0  # skips asked for so far; a frame on the way is shown only if asked after the one shown
+        self._shown = 0
         self._cache = OrderedDict()  # (path, reduced) -> (image, scale)
         self._pending = {}  # (path, reduced) -> future
         self._poll = QTimer(self)
@@ -653,13 +677,16 @@ class TimelapsePane(QWidget):
         self.speed.valueChanged.connect(self._set_speed)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.valueChanged.connect(self._slider_moved)
-        self.slider.sliderReleased.connect(lambda: self.show_frame(self.slider.value()))
+        self.slider.sliderReleased.connect(lambda: self.show_frame(self.slider.value(), reduced=self.timer.isActive()))
+        self.back_button, self.forward_button = QToolButton(), QToolButton()
+        for button, text, step, tip in ((self.back_button, '\N{BLACK LEFT-POINTING SMALL TRIANGLE}', -1, 'before'),
+                                        (self.forward_button, '\N{BLACK RIGHT-POINTING SMALL TRIANGLE}', 1, 'after')):
+            button.setText(text)
+            button.setToolTip(f'The frame {tip} this one (hold to keep stepping)')
+            button.setAutoRepeat(True)
+            button.clicked.connect(lambda _=False, step=step: self.step(step))
         self.frame_label = _compact(QLabel())
-        self.canvas = NestMapCanvas(editable=False)
-        self.canvas.color_for = labeler.color_for
-        self.canvas.is_visible = labeler._shape_visible
-        self.canvas.fill = labeler.fill_action.isChecked()
-        labeler._watch_view(self.canvas)
+        self.canvas = labeler._recording_canvas(self)
         _compact(self.phase_choice)
         self.slider.setMinimumWidth(40)
         top = QHBoxLayout()
@@ -669,6 +696,8 @@ class TimelapsePane(QWidget):
         controls = QHBoxLayout()
         controls.addWidget(self.play_button)
         controls.addWidget(self.speed)
+        controls.addWidget(self.back_button)
+        controls.addWidget(self.forward_button)
         controls.addWidget(self.slider, 1)
         controls.addWidget(self.frame_label, 1)
         layout = QVBoxLayout(self)
@@ -703,10 +732,12 @@ class TimelapsePane(QWidget):
             self.phase_choice.setCurrentIndex(max(index, 0))
             self.phase_choice.blockSignals(False)
         self.frames = self.day.in_phase(self.phase_choice.currentData())
+        self._want = self._seeking = None  # a decode still running for the old list lands in the cache only
         self.slider.blockSignals(True)
         self.slider.setRange(0, max(len(self.frames) - 1, 0))
         self.slider.blockSignals(False)
-        self.play_button.setEnabled(len(self.frames) > 1)
+        for widget in (self.play_button, self.back_button, self.forward_button):
+            widget.setEnabled(len(self.frames) > 1)
         if self.frames:
             self.show_frame(0)
         else:
@@ -723,7 +754,8 @@ class TimelapsePane(QWidget):
         self.phase_choice.blockSignals(False)
         self.canvas.set_image(None)
         self.frame_label.setText(message)
-        self.play_button.setEnabled(False)
+        for widget in (self.play_button, self.back_button, self.forward_button):
+            widget.setEnabled(False)
 
     def _request(self, index, reduced):
         key = (self.frames[index], reduced)
@@ -732,48 +764,103 @@ class TimelapsePane(QWidget):
             self._poll.start()
 
     def show_frame(self, index, reduced=False):
-        """Show a frame as soon as it is decoded (a quarter-size copy stands in for a full one)."""
+        """Go to a frame: shown as soon as it is decoded, a quarter-size copy standing in for a full one.
+
+        Frames still queued from before (read ahead for playing, or an earlier skip) are dropped, and frames
+        decoded on the way to this one are shown as they arrive.
+        """
         if not (0 <= index < len(self.frames)):
             return
         self._want = (index, reduced)
-        self._request(index, reduced)
-        quick = (self.frames[index], True)
-        if not reduced and quick in self._cache:
+        self._asked += 1
+        key, quick = (self.frames[index], reduced), (self.frames[index], True)
+        for pending, future in list(self._pending.items()):
+            if pending != key and (self._seeking is None or pending != self._seeking[1]) and future.cancel():
+                del self._pending[pending]
+        if not reduced and key not in self._cache and quick in self._cache:
             self._display(index, *self._cache[quick])
+            self._shown = self._asked
         self._collect()
 
+    def step(self, step):
+        """Go one frame back (-1) or forward (1), from the frame being skipped to if there is one; stops playing."""
+        if len(self.frames) < 2:
+            return
+        self.set_playing(False)
+        target = (self._want[0] if self._want is not None else self.frame_index) + step
+        if not 0 <= target < len(self.frames):
+            return
+        if self.slider.value() == target:
+            self.show_frame(target)
+        else:
+            self.slider.setValue(target)  # shows it, through _slider_moved
+
     def _collect(self):
+        failed = set()
         for key, future in list(self._pending.items()):
             if future.done():
                 del self._pending[key]
+                if future.cancelled():
+                    continue
                 try:
                     self._cache[key] = future.result()
                 except Exception as error:  # a damaged frame: say so, keep going
                     self.frame_label.setText(str(error))
+                    failed.add(key)
                     continue
-                while len(self._cache) > TIMELAPSE_CACHE:
-                    self._cache.popitem(last=False)
-        if not self._pending:
-            self._poll.stop()
+                self._trim_cache()
+        wanted = None
+        if self._want is not None and self._want[0] < len(self.frames):
+            wanted = (self.frames[self._want[0]], self._want[1])
+        if self._seeking is not None and self._seeking[1] not in self._pending:
+            (index, key, ask), self._seeking = self._seeking, None
+            if (wanted is not None and key != wanted and ask > self._shown and key in self._cache
+                    and index < len(self.frames) and self.frames[index] == key[0]):
+                self._display(index, *self._cache[key])  # a frame on the way to the one wanted
+                self._shown = ask
         if self._want is not None:
             index, reduced = self._want
-            key = (self.frames[index], reduced) if index < len(self.frames) else None
-            if key in self._cache:
+            key = wanted
+            if key is None or key in failed:
+                self._want = None
+            elif key in self._cache:
                 self._want = None
                 self._cache.move_to_end(key)
                 self._display(index, *self._cache[key])
+                self._shown = self._asked
+            elif self._seeking is None:  # one skip decoding at a time, always the latest
+                self._seeking = (index, key, self._asked)
+                self._request(index, reduced)
+        if not self._pending:
+            self._poll.stop()
+
+    def _trim_cache(self):
+        """Keep the most recent frames: TIMELAPSE_CACHE in all, TIMELAPSE_FULL_CACHE of them at full size."""
+        full = [key for key in self._cache if not key[1]]
+        for key in full[:max(len(full) - TIMELAPSE_FULL_CACHE, 0)]:
+            del self._cache[key]
+        while len(self._cache) > TIMELAPSE_CACHE:
+            self._cache.popitem(last=False)
 
     def _display(self, index, image, scale):
         self.frame_index = index
         first = self.canvas.image_size is None
         self.canvas.set_image(self.labeler._qimage(image), scale)  # keeps the view the user has
-        self.slider.blockSignals(True)
-        self.slider.setValue(index)
-        self.slider.blockSignals(False)
+        if not self.slider.isSliderDown() and (self._want is None or self._want[0] == index):
+            # Not under a drag, and not back from the frame being skipped to: the slider is there already.
+            self.slider.blockSignals(True)
+            self.slider.setValue(index)
+            self.slider.blockSignals(False)
         self.frame_label.setText(f'{self.day.describe(self.frames[index])}  ({index + 1}/{len(self.frames)})')
         self.frame_label.setToolTip(self.frame_label.text())
         if first:
             self.labeler._sync_pane(self.canvas)
+
+    def seen(self):
+        """Where a point placed on this view now was seen: the recording whose frame is shown, and its ramp phase."""
+        if self.day is None or not (0 <= self.frame_index < len(self.frames)):
+            return None
+        return self.day.seen(self.frames[self.frame_index], 'timelapse')
 
     def refresh_image(self):
         if self.frames:
@@ -781,8 +868,9 @@ class TimelapsePane(QWidget):
             self.show_frame(self.frame_index, reduced=self.timer.isActive())
 
     def _slider_moved(self, value):
-        if value != self.frame_index:
-            self.show_frame(value, reduced=True)
+        # A quarter-size frame while dragging or playing; a click, arrow key or wheel step when paused goes
+        # straight to full size (a PNG frame decodes in about the same time either way).
+        self.show_frame(value, reduced=self.slider.isSliderDown() or self.timer.isActive())
 
     def set_playing(self, on):
         playing = on and len(self.frames) > 1
@@ -797,6 +885,9 @@ class TimelapsePane(QWidget):
             self.show_frame(self.frame_index)  # full size when paused
 
     def _advance(self):
+        if self._want is not None or self.slider.isSliderDown():
+            self._collect()  # skipping: carry on from the frame skipped to once it is shown
+            return
         count = len(self.frames)
         for ahead in range(1, TIMELAPSE_AHEAD + 1):
             self._request((self.frame_index + ahead) % count, True)
@@ -817,7 +908,7 @@ class TimelapsePane(QWidget):
             future.cancel()
         self._pending.clear()
         self._poll.stop()
-        self._want = None
+        self._want = self._seeking = None
 
 
 class NestMapLabeler(QMainWindow):
@@ -890,6 +981,8 @@ class NestMapLabeler(QMainWindow):
         self.canvas.shapeDrawn.connect(self.on_shape_drawn)
         self.canvas.edited.connect(self.on_canvas_edited)
         self.canvas.selectionChanged.connect(self._sync_shape_list_selection)
+        self._sharing_selection = False
+        self.canvas.selectionChanged.connect(lambda: self._share_selection(self.canvas))
         self.canvas.labelEditRequested.connect(self.edit_label)
         self.canvas.statusChanged.connect(lambda text: self.statusBar().showMessage(text))
         self._syncing_views = False
@@ -1351,6 +1444,8 @@ class NestMapLabeler(QMainWindow):
                                 'colony folders.')
             self.canvas.set_image(None)
             self.canvas.set_shapes([])
+            for pane in self._recording_panes():
+                pane.canvas.set_shapes(self.shapes)
             self._update_enabled()
             return True
         start = None
@@ -1580,7 +1675,8 @@ class NestMapLabeler(QMainWindow):
             return
         answer = QMessageBox.question(
             self, 'Write CSVs?',
-            f'Write a CSV for each of the {len(labelled)} labelled images?\n\n'
+            f'Write a CSV for each of the {len(labelled)} labelled images, and list their ejected larvae '
+            f'afresh in {TABLE_NAME}?\n\n'
             'Existing CSVs with the same names are overwritten. Their previous versions are kept in the '
             '.nest_map_history folder beside them. Unsaved changes to the current image are not included; '
             'save first.',
@@ -1590,12 +1686,17 @@ class NestMapLabeler(QMainWindow):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             count = write_folder_csvs(labelled, self.saver)
-        finally:
+            tables = self.saver.rebuild_ejected_larvae(labelled)
+        except (OSError, ValueError) as error:
             QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, 'Not Written', str(error))
+            return
+        QApplication.restoreOverrideCursor()
         for index in range(len(self.images)):
             self._mark_image_item(index)
         self._refresh_banner()
-        QMessageBox.information(self, 'CSVs Written', f'Wrote {count} CSV files.')
+        listed = ''.join(f'\n\nListed {rows} ejected larvae in {table}.' for table, rows in tables)
+        QMessageBox.information(self, 'CSVs Written', f'Wrote {count} CSV files.{listed}')
 
     def remove_labels(self):
         image = self.image
@@ -1604,7 +1705,8 @@ class NestMapLabeler(QMainWindow):
         answer = QMessageBox.question(
             self, 'Remove Labels?',
             f'Remove the labels of {image.name}? The JSON moves into the .nest_map_history folder beside it, '
-            'so it can be put back by hand. Its CSV and annotated image are left as they are.',
+            f'so it can be put back by hand. Its CSV and annotated image are left as they are; its ejected '
+            f'larvae leave {TABLE_NAME}.',
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         if answer != QMessageBox.StandardButton.Yes:
             return
@@ -1629,6 +1731,8 @@ class NestMapLabeler(QMainWindow):
     # ------------------------------------------------------------------------------- editing
     def set_mode(self, mode):
         self.canvas.set_mode(mode)
+        for pane in self._recording_panes():
+            pane.canvas.set_mode(mode)  # the point tool places points there too
         self.mode_actions[mode].setChecked(True)
         self.mode_label.setText('Editing shapes' if mode == 'edit' else f'Drawing: {MODE_NAMES[mode]}')
         self._update_enabled()
@@ -1672,11 +1776,13 @@ class NestMapLabeler(QMainWindow):
         labels += sorted({shape.get('label') for shape in self.shapes} - set(labels) - {None})
         return labels
 
-    def on_shape_drawn(self, shape_type, points):
-        group, description = None, ''
+    def on_shape_drawn(self, shape_type, points, description='', seen=None):
+        """Label a shape just drawn and add it. `seen` is where a point placed on a recording was seen."""
+        group = None
         current = self.label_list.currentItem()
         if self.ask_label_action.isChecked() or current is None:
-            dialog = LabelDialog(self, self._all_labels(), self._default_label(shape_type), title='New Shape')
+            dialog = LabelDialog(self, self._all_labels(), self._default_label(shape_type), description=description,
+                                 title='New Shape')
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             label, group, _, description = dialog.values()
@@ -1686,7 +1792,10 @@ class NestMapLabeler(QMainWindow):
             self.label_set.labels.append(label)
         self.last_label[shape_type] = label
         self._checkpoint()
-        self.shapes.append(new_shape(label, shape_type, points, group, description))
+        shape = new_shape(label, shape_type, points, group, description)
+        if seen:
+            shape[SEEN_KEY] = seen
+        self.shapes.append(shape)
         self.canvas.set_shapes(self.shapes)
         self.canvas.select([len(self.shapes) - 1])
         self._refresh()
@@ -1769,6 +1878,55 @@ class NestMapLabeler(QMainWindow):
 
     def _recording_panes(self):
         return ([self.timelapse_pane] if self.timelapse_pane is not None else []) + self.video_panes
+
+    def _recording_canvas(self, pane):
+        """The canvas of a view of recordings: it draws the map being edited over each frame, and takes points.
+
+        Ejected larvae are seen in the recordings, not in the composite (the median leaves out what moves),
+        so the point tool places points on a recording too. A point is saved with the colony-day's map, at
+        the frame's pixel, which is the composite's pixel (the composite is the median of these frames).
+        Points can be picked, moved, relabelled and deleted there; other shapes are drawn but are edited on
+        the composite.
+        """
+        canvas = NestMapCanvas(shape_types=('point',))
+        canvas.color_for = self.color_for
+        canvas.is_visible = self._shape_visible
+        canvas.fill = self.fill_action.isChecked()
+        canvas.set_mode(self.canvas.mode)
+        canvas.shapeDrawn.connect(lambda kind, points: self._shape_drawn_on_recording(pane, kind, points))
+        canvas.edited.connect(self.on_canvas_edited)
+        canvas.selectionChanged.connect(lambda: self._share_selection(canvas))
+        canvas.labelEditRequested.connect(self.edit_label)
+        canvas.statusChanged.connect(lambda text: self.statusBar().showMessage(text))
+        canvas.contextMenuRequested.connect(self._show_context_menu)
+        canvas.escapePressed.connect(lambda: self.set_mode('edit'))
+        self._watch_view(canvas)
+        return canvas
+
+    def _shape_drawn_on_recording(self, pane, shape_type, points):
+        """A point placed on a recording: note the frame it was seen on, and stop there if it was playing."""
+        if self.image is None:
+            return
+        seen = pane.seen()  # the frame on screen when it was clicked, before anything moves on
+        pane.set_playing(False)
+        self.on_shape_drawn(shape_type, points, seen_text(seen) if seen else '', seen)
+
+    def _share_selection(self, source):
+        """One selection for the map in every view that edits it, so Delete and Edit Label act on it."""
+        if self._sharing_selection:
+            return
+        self._sharing_selection = True
+        try:
+            for canvas in [self.canvas] + [pane.canvas for pane in self._recording_panes()]:
+                if canvas is not source:
+                    canvas.select(source.selected)
+        finally:
+            self._sharing_selection = False
+
+    def _repaint_maps(self):
+        """Redraw the map being edited, on the composite and over the recordings."""
+        for canvas in [self.canvas] + [pane.canvas for pane in self._recording_panes()]:
+            canvas.viewport().update()
 
     def _side_canvases(self):
         return [self.previous_pane.canvas, self.next_pane.canvas] + [pane.canvas for pane in self._recording_panes()]
@@ -2001,6 +2159,7 @@ class NestMapLabeler(QMainWindow):
         for index, pane in enumerate(panes):
             self.video_grid.addWidget(pane, index // columns, index % columns)
             pane.canvas.set_shapes(self.shapes)
+            pane.canvas.selected = [i for i in self.canvas.selected if i < len(self.shapes)]
             pane.canvas.fill = self.fill_action.isChecked()
 
     def _update_videos(self):
@@ -2192,7 +2351,7 @@ class NestMapLabeler(QMainWindow):
     def _refresh(self):
         self.canvas.viewport().update()
         for pane in self._recording_panes():
-            pane.canvas.viewport().update()  # they draw the map being edited
+            pane.canvas.set_shapes(self.shapes)  # they draw and take points on the map being edited
         self._fill_label_list()
         self._fill_shape_list()
         self._refresh_banner()
@@ -2259,7 +2418,7 @@ class NestMapLabeler(QMainWindow):
         else:
             self.hidden_shapes.add(index)
             self.canvas.select([i for i in self.canvas.selected if i != index])
-        self.canvas.viewport().update()
+        self._repaint_maps()
 
     def _label_visibility_changed(self, item):
         if self._syncing_lists:
@@ -2270,7 +2429,7 @@ class NestMapLabeler(QMainWindow):
         else:
             self.hidden_labels.add(label)
             self.canvas.select([i for i in self.canvas.selected if self.shapes[i].get('label') != label])
-        self.canvas.viewport().update()
+        self._repaint_maps()
 
     def _refresh_banner(self):
         image = self.image

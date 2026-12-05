@@ -9,6 +9,8 @@ analysis (BuzzAnalysis/nest_labeling.py) keep reading them. Beside each image ``
   ejected-larvae points are left out, since they are not brood in the nest (``EJECTED_LARVAE_LABELS``);
 - ``<name>_annotated.png``: the image with every shape drawn and a legend.
 
+The ejected-larvae points of every map are listed in one ``ejected_larvae.csv`` (core/ejected_larvae.py).
+
 Before a file is first overwritten in a labeling session, its previous version is copied into
 ``.nest_map_history/`` in the same folder, named so no ``*.json``/``*.csv``/image search matches it.
 """
@@ -324,8 +326,12 @@ def new_map_data(image, size, shapes=()):
 
 
 def seeded_map_data(previous, image, size):
-    """The previous day's labels carried onto an image, as LabelNests seeds an unlabelled day."""
+    """The previous day's labels carried onto an image, as LabelNests seeds an unlabelled day.
+
+    Ejected larvae are not carried: they were seen in the previous day's recordings, not in this day's.
+    """
     data = deepcopy(previous)
+    data['shapes'] = [shape for shape in data.get('shapes', []) if not is_ejected_larvae_label(shape.get('label'))]
     width, height = size
     data['imagePath'] = Path(image).name
     data['imageData'] = image_data(image)
@@ -473,13 +479,17 @@ class Saver:
             self.kept.add(path)
 
     def save(self, image, data, image_bgr=None):
-        """Write the JSON, then the CSV and annotated image when they are on. Returns the paths."""
+        """Write the JSON, the ejected-larvae table if it changes, then the CSV and annotated image when they
+        are on. Returns the paths written."""
         image = Path(image)
         written = []
         target = json_path(image)
         self._keep(target)
         _write_text(target, json.dumps(data, indent=2))
         written.append(target)
+        table = self.save_ejected_larvae(image, data)
+        if table is not None:
+            written.append(table)
         if self.write_csv:
             written.append(self.save_csv(image, data))
         if self.write_annotated:
@@ -491,6 +501,31 @@ class Saver:
         self._keep(target)
         _write_text(target, csv_text(data))
         return target
+
+    def save_ejected_larvae(self, image, data):
+        """Bring an image's rows of the ejected-larvae table (core/ejected_larvae.py) up to date with `data`.
+        Returns the table's path, or None when it did not change."""
+        from core.ejected_larvae import updated_table
+        update = updated_table(image, data)
+        if update is None:
+            return None
+        table, text = update
+        self._keep(table)
+        _write_text(table, text)
+        return table
+
+    def rebuild_ejected_larvae(self, images):
+        """Rewrite the ejected-larvae tables of these images from every map in their folders.
+        Returns [(table, rows)], leaving out tables that would be empty and are not there yet."""
+        from core.ejected_larvae import rebuilt_table, table_path
+        written = []
+        for table in sorted({table_path(image) for image in images}):
+            text, count = rebuilt_table(table)
+            if count or table.is_file():
+                self._keep(table)
+                _write_text(table, text)
+                written.append((table, count))
+        return written
 
     def save_annotated(self, image, data, image_bgr=None):
         import cv2
@@ -510,13 +545,15 @@ class Saver:
         return target
 
     def remove_labels(self, image):
-        """Move an image's JSON into the history (LabelMe's Delete File, but recoverable)."""
+        """Move an image's JSON into the history (LabelMe's Delete File, but recoverable), and take its
+        ejected larvae out of the table."""
         target = json_path(image)
         if target.is_file():
             history = target.parent / HISTORY_DIR
             history.mkdir(exist_ok=True)
             destination = history / history_name(target, history_stamp() + '-removed')
             shutil.move(str(target), destination)
+            self.save_ejected_larvae(image, {'shapes': []})
             return destination
         return None
 

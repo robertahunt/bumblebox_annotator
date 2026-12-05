@@ -76,6 +76,10 @@ working. Beside each `<name>.png`:
 | `<name>.csv` | Brood-map rows: one per circle or point, one per polygon vertex. They match the LabelNests "Convert all JSON files to CSV" output byte for byte, except that [ejected larvae](#ejected-larvae) are left out. On by default (**File > Write CSV When Saving**). |
 | `<name>_annotated.png` | The image with every shape and a legend, in the LabelNests colours. On by default (**File > Write Annotated Image When Saving**). |
 
+One more file lists the [ejected larvae](#ejected-larvae) of every map:
+`ejected_larvae.csv`, in the folder of colony folders (`Composite Nest Images`). Saving a
+map updates its rows in it. See [The ejected-larvae table](#the-ejected-larvae-table).
+
 Before the first save in a session overwrites a JSON or CSV, its previous version is
 copied into the hidden `.nest_map_history/` folder beside it. Each file is copied once
 per session, not once per save. The copies end in `.bak`, so searches for `*.json` or
@@ -83,7 +87,7 @@ per session, not once per save. The copies end in `.bak`, so searches for `*.jso
 JSON into that folder rather than deleting it.
 
 **File > Write CSVs for Every Labelled Image...** rewrites every CSV from its JSON, as the
-LabelNests button did. As of 2026-12-02, one 2021 CSV was older than its JSON and two
+LabelNests button did, and rebuilds `ejected_larvae.csv` from every map. As of 2026-12-02, one 2021 CSV was older than its JSON and two
 rows short (colony 5, 2021-06-10), and colony 39 had no CSV. The banner reports a CSV or
 annotated image that is missing or older than its labels.
 
@@ -115,11 +119,14 @@ composite timelapse shows each frame's phase.
 
 - **Beside the image** (above the image, or **View > Beside the Image**) shows nothing,
   the previous day, the next day, both days, or **this day's recordings** (below),
-  read-only next to the image being edited. Each view has its own **Shapes** switch.
+  next to the image being edited. The other days are read-only; the recordings take
+  points ([Points on the recordings](#points-on-the-recordings)). Each view has its own
+  **Shapes** switch.
   **View > Keep Side Views in Step** zooms and scrolls them with the main view.
 - An image without labels starts with a copy of the previous day's shapes (**File >
   Start Unlabelled Days From the Day Before**, Ctrl+P). LabelNests did the same. The copy
-  is not saved until you save, and leaving the image asks first.
+  is not saved until you save, and leaving the image asks first. Ejected larvae are not
+  copied: they were seen in the previous day's recordings.
 - Leaving an image with unsaved changes asks whether to save, unless **File > Save
   Automatically** is on.
 
@@ -140,6 +147,18 @@ with its time and, on the ramp day, its ramp phase and ambient temperature. Its 
 plays the whole day or one ramp phase only. The slider moves through the frames, and
 the fps box sets the speed (8 frames per second by default; read from the drive on the
 coordinator's computer it played at 7.7 of 8). Frames play at a quarter of full size and show at full size when paused.
+
+- The ◀ and ▶ buttons beside the speed go one frame back or forward, and stop playing.
+  Hold one to keep stepping.
+- Dragging the slider shows frames on the way and then the frame let go on, at full
+  size. Clicking the slider, its arrow keys and the mouse wheel go straight to full
+  size. On colony 12, read from the drive, a drag across 200 frames reached its frame
+  at full size 0.2 s after letting go.
+- While playing, skipping goes to the frame chosen and plays on from there.
+- Each frame takes about 0.12 s to decode, plus the time to read it from the drive. Only
+  the latest frame asked for is decoded (fixed 2026-12-05). Before, every frame passed
+  was queued, so a drag across the day showed nothing for 20 s or more, and a click on
+  the slider left a blurry quarter-size frame.
 
 ### Videos by ramp phase
 
@@ -187,7 +206,8 @@ paused.
 ### Folders
 
 The map being edited is drawn over every view, so shapes can be checked against the
-live nest. Untick **Shapes** to see a frame alone. **Folders** (also in **View**) sets
+live nest, and points can be placed there (below). Untick **Shapes** to see a frame
+alone. **Folders** (also in **View**) sets
 where the three sources are; until you choose, they are found by themselves:
 
 - **Recordings Folder...**: the videos, such as
@@ -200,6 +220,33 @@ where the three sources are; until you choose, they are found by themselves:
 Folders named for the day (for `col_12-2021-06-12-nest_image.png`, a folder
 `col_12-2021-06-12`) are found up to five folders down. If a chosen folder's drive is
 not connected, the status line says so.
+
+### Points on the recordings
+
+Some things the median composite leaves out, such as ejected larvae that lie outside the
+nest and get moved around. They can be marked on the recordings instead (added
+2026-12-05):
+
+- With the point tool (P), a click on the composite timelapse or a video view adds a
+  point to the map being edited. It goes at the frame's pixel. The composite is the
+  median of these frames, so their pixels are its pixels: the point is in the same
+  place on the composite and on every view.
+- A playing view stops at the frame clicked. The point's description says where it was
+  seen, for example `seen in timelapse 13:00:01 (upper cooling, 25.0 °C)` or
+  `seen in recording 13:00:01 frame 37/75 (upper cooling, 25.0 °C)`. **Shapes** lists
+  it. With **Ask for a Label After Each Shape** on, the label dialog shows it, so it can
+  be kept or changed. Moving the point later does not change it. The same details are
+  also saved as fields of the point, which the
+  [ejected-larvae table](#the-ejected-larvae-table) reads, so editing the description
+  does not change the table.
+- In edit mode, points can be picked, dragged, relabelled (double-click) and deleted on
+  these views. A selection made there is also the selection on the image being edited,
+  and the other way round. **Edit Label**, **Delete** and **Undo** work wherever it was
+  made.
+- Other shapes are drawn over the recordings but are drawn and edited on the composite
+  only. With another tool chosen, dragging a recording pans it.
+- A point belongs to the colony-day's map like any other shape, and is saved with the
+  whole-day composite. It is drawn on every frame, not only the one it was seen on.
 
 ## Composites of part of a day
 
@@ -289,25 +336,65 @@ has three point labels for them:
 These are the analysis's ramp boundaries: cooling runs from the ramp start to the coldest
 time, and recovery from the coldest time to the return to 27 °C.
 
-- To see each time, choose **This day's recordings** beside the image and pick, in a
-  video view's phase list:
+- Ejected larvae do not show in the composite, so they are marked on the recordings
+  ([Points on the recordings](#points-on-the-recordings)). To see each time, choose
+  **This day's recordings** beside the image and pick, in a video view's phase list:
   - for the start of cooling, the first recording of **Upper cooling**;
   - for the end of cooling, the last recording of **Lower cooling**;
   - for the end of recovery, the last recording of **Upper recovery**.
-- With the point tool (P), mark every ejected larva visible at that time with that
-  time's label. A larva still lying there at a later time is marked again with the later
-  label. With **Ask for a Label After Each Shape** off, every point takes the label
-  selected in **Labels**.
+
+  Or choose the same phase in the **Composite timelapse** list and go to its first or
+  last frame.
+- With the point tool (P), click every ejected larva visible at that time, on that view,
+  with that time's label. Each point's description records the recording it was seen
+  on. A larva still lying there at a later time is marked again with the later label.
+  With **Ask for a Label After Each Shape** off, every point takes the label selected
+  in **Labels**.
 - **Labels** shows how many of each are on the image. Untick the other two to see one
   time alone.
 - They are saved in the `.json` and drawn in the annotated image in the colours above.
   They are left out of the `.csv`: they are not brood in the nest, and the analysis
   reads every label with "larva" in it as larvae. Any label beginning "Ejected" is left
   out (`core.nest_maps.is_ejected_larvae_label`). LabelNests' own JSON-to-CSV
-  conversion still includes them.
+  conversion still includes them. They are listed in `ejected_larvae.csv` instead
+  (below).
 - The original labelmerc is kept in the project's
   `Composite Nest Images/.nest_map_history/`. `verify_project` reports the labelmerc
   as changed.
+
+### The ejected-larvae table
+
+`ejected_larvae.csv` lists every ejected-larvae point of every map, one row each (added
+2026-12-05). It sits in the folder of colony folders (in `2021_vosnesenskii`,
+`Composite Nest Images/ejected_larvae.csv`), or beside the images when their folder is
+not named after a colony. In Python, `pandas.read_csv` reads it, and
+`groupby(['colony', 'time_point']).size()` gives the count at each time.
+
+| Column | What it holds |
+| --- | --- |
+| `colony`, `day` | from the map's file name |
+| `time_point` | 1, 2 or 3, from the label (`Ejected larvae 2, ...` is 2) |
+| `label` | the full label |
+| `x`, `y` | full-size composite pixels, the same as the frames' pixels |
+| `seen_in` | `timelapse` or `recording`; empty for a point placed on the composite |
+| `recording_time` | the recording's time, `HH:MM:SS` |
+| `frame` | the frame of a recording, counting from 1; empty on the timelapse |
+| `phase` | `upper_cooling`, `lower_cooling`, `lower_recovery` or `upper_recovery`; empty outside their temperature bands |
+| `analysis_phase` | the analysis's `ramp_phase`, such as `cooling` or `return_to_baseline` |
+| `ambient_c` | the ambient temperature at that recording, °C |
+| `description` | the point's description |
+| `map`, `object_index` | the map's `.json` from the table's folder, and the point's position in its shapes |
+
+- Saving a map replaces that map's rows. Rows change only when its points do, so saving
+  other maps leaves the table as it is. **Remove This Image's Labels...** takes the map's
+  rows out.
+- The table is started when the first map with ejected larvae is saved. It then lists
+  every map in the folder, including those saved earlier.
+- Points placed before 2026-12-05's update have no fields. Their recording, frame and
+  phase are read from the description instead, and the temperature is to 0.1 °C.
+- A map edited outside the labeler, in LabelMe for example, is not updated in the table
+  until it is saved here or **Write CSVs for Every Labelled Image...** is run.
+- Its previous version is kept in `.nest_map_history/`, like the CSVs.
 
 ## Differences from LabelNests and LabelMe
 

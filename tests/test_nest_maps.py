@@ -1,8 +1,10 @@
 """The nest map labeler reads and writes LabelMe nest maps as LabelNests and the 2021 analysis expect."""
+import csv
 import gzip
 import json
 import os
 import stat
+import time
 from types import SimpleNamespace
 
 import cv2
@@ -13,10 +15,12 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 
 import gui.nest_map_labeler as labeler
+from core.ejected_larvae import parse_seen, seen_details, seen_text
+from core.ejected_larvae import table_path as ejected_table_path
 from core.nest_maps import (EJECTED_LARVAE_BGR, EJECTED_LARVAE_LABELS, HISTORY_DIR, Saver, annotated_path, colony_of,
                             csv_path, csv_text, file_status, is_ejected_larvae_label, json_path, labels_for,
-                            list_nest_images, neighbours, read_nest_map, render_annotated, seeded_map_data,
-                            shape_type_for_label)
+                            list_nest_images, neighbours, new_map_data, read_nest_map, render_annotated,
+                            seeded_map_data, shape_type_for_label)
 
 # One application for the whole module: Qt cannot destroy and recreate it between tests.
 APP = QApplication.instance() or QApplication([])
@@ -117,6 +121,78 @@ def test_ejected_larvae_are_points_kept_out_of_the_csv_with_colours_of_their_own
     assert [tuple(int(v) for v in drawn[60, 60 + 80 * k]) for k in range(3)] == colours
 
 
+def test_where_a_point_was_seen_is_written_and_read_back():
+    seen = seen_details('recording', '14:00:01', 'cooling', 'upper_cooling', 27.73, frame=1, frames=75)
+    assert seen == {'view': 'recording', 'time': '14:00:01', 'frame': 1, 'frames': 75, 'phase': 'upper_cooling',
+                    'analysis_phase': 'cooling', 'ambient_c': 27.73}
+    assert seen_text(seen) == 'seen in recording 14:00:01 frame 1/75 (upper cooling, 27.7 \N{DEGREE SIGN}C)'
+    # Points saved before the fields were added have only the sentence (the temperature to 0.1 °C).
+    assert parse_seen(seen_text(seen)) == dict(seen, ambient_c=27.7)
+    outside_bands = 'seen in timelapse 13:56:01 (cooling, 28.5 \N{DEGREE SIGN}C)'  # above the upper cooling band
+    assert parse_seen(outside_bands) == {'view': 'timelapse', 'time': '13:56:01', 'phase': None,
+                                         'analysis_phase': 'cooling', 'ambient_c': 28.5}
+    assert seen_text(parse_seen(outside_bands)) == outside_bands
+    off_ramp = seen_details('timelapse', '09:00:01')
+    assert seen_text(off_ramp) == 'seen in timelapse 09:00:01' and parse_seen('seen in timelapse 09:00:01') == off_ramp
+    assert parse_seen('') is None and parse_seen('a note') is None
+
+
+def test_ejected_larvae_are_listed_in_one_table_kept_up_to_date(nest_folder):
+    root, days = nest_folder
+    first, second, _ = EJECTED_LARVAE_LABELS
+    table = root / 'ejected_larvae.csv'
+    saver = Saver()
+    # A map without ejected larvae starts no table.
+    assert table not in saver.save(days[0], read_nest_map(days[0])) and not table.exists()
+
+    # Another colony's map saved before there was a table, with one point described in the old way only.
+    other = root / 'Colony_02' / 'col_2-2021-06-08-nest_image.png'
+    other.parent.mkdir()
+    _image(other, 80)
+    old = dict(_ejected(second, 30.0, 40.0), description='seen in timelapse 13:56:01 (cooling, 28.5 \N{DEGREE SIGN}C)')
+    json_path(other).write_text(json.dumps({'shapes': [old], 'imagePath': other.name}))
+
+    recorded = dict(_ejected(first, 5.5, 6.25), description='seen in recording 11:00:01 frame 2/5 (lower cooling, '
+                                                          '10.0 \N{DEGREE SIGN}C)  edited',
+                    seen=seen_details('recording', '11:00:01', 'cooling', 'lower_cooling', 10.04, 2, 5))
+    data = new_map_data(days[1], (WIDTH, HEIGHT), DAY_ONE_SHAPES[:1] + [_ejected(second, 7.0, 8.0), recorded])
+    assert table in saver.save(days[1], data)
+    header, *rows = table.read_text().splitlines()
+    assert header == ('colony,day,time_point,label,x,y,seen_in,recording_time,frame,phase,analysis_phase,ambient_c,'
+                      'description,map,object_index')
+    assert rows == [  # every map in the folder, by map, then time point and drawing order
+        # The fields, not the description, which was edited.
+        f'1,2021-06-08,1,"{first}",5.5,6.25,recording,11:00:01,2,lower_cooling,cooling,10.04,'
+        f'"seen in recording 11:00:01 frame 2/5 (lower cooling, 10.0 °C)  edited",'
+        f'Colony_01/col_1-2021-06-08-nest_image.json,2',
+        f'1,2021-06-08,2,"{second}",7.0,8.0,,,,,,,,Colony_01/col_1-2021-06-08-nest_image.json,1',
+        f'2,2021-06-08,2,"{second}",30.0,40.0,timelapse,13:56:01,,,cooling,28.5,'
+        f'"seen in timelapse 13:56:01 (cooling, 28.5 °C)",Colony_02/col_2-2021-06-08-nest_image.json,0']
+    assert not any(row.startswith('1,2021-06-07') for row in rows)
+
+    # Saving again unchanged leaves the table alone; a moved point is updated in place.
+    assert table not in saver.save(days[1], data)
+    before = table.read_bytes()
+    saver = Saver()  # a later labeling session keeps the table as it was before it, once
+    for x in (9.0, 9.25):
+        data['shapes'][1]['points'] = [[x, 9.5]]
+        saver.save(days[1], data)
+    assert ',9.25,9.5,' in table.read_text() and table.read_text().count('Colony_01/') == 2
+    history = [p for p in (root / HISTORY_DIR).iterdir() if p.name.startswith('ejected_larvae.csv.')]
+    assert len(history) == 1 and history[0].read_bytes() == before
+
+    # Removing a map's labels takes its points out; a rebuild reads every map afresh.
+    saver.remove_labels(days[1])
+    assert table.read_text().count('\n') == 2 and 'Colony_02/' in table.read_text()
+    table.write_text('not a table')
+    assert saver.rebuild_ejected_larvae([days[0], other]) == [(table, 1)]
+    assert table.read_text().splitlines()[1].startswith('2,2021-06-08,2,')
+
+    # Outside colony folders the table sits beside the images.
+    assert ejected_table_path(root.parent / 'start_of_ramp_images' / 'col_12-2021-06-12_13-00-01.png') == (
+        root.parent / 'start_of_ramp_images' / 'ejected_larvae.csv')
+
+
 def test_only_days_of_one_colony_are_neighbours(tmp_path):
     ramp = tmp_path / 'start_of_ramp_images'
     ramp.mkdir()
@@ -156,7 +232,9 @@ def test_saving_an_unchanged_map_rewrites_it_byte_for_byte_and_keeps_the_old_fil
 
 def test_seeding_copies_the_shapes_with_the_new_image_embedded(nest_folder):
     _, days = nest_folder
-    data = seeded_map_data(read_nest_map(days[0]), days[1], (WIDTH, HEIGHT))
+    previous = read_nest_map(days[0])
+    previous['shapes'].append(_ejected(EJECTED_LARVAE_LABELS[0], 5.0, 6.0))  # seen in that day's recordings only
+    data = seeded_map_data(previous, days[1], (WIDTH, HEIGHT))
     assert data['shapes'] == DAY_ONE_SHAPES and data['imagePath'] == days[1].name
     assert data['imageData'] != 'aW1hZ2U=' and data['imageHeight'] == HEIGHT
 
@@ -614,6 +692,62 @@ def test_the_composite_timelapse_plays_the_days_frames(window, recordings, monke
     assert win.timelapse_pane is None and len(win.video_panes) == 4
 
 
+def test_skipping_through_the_timelapse_goes_straight_to_the_frame_asked_for(window, recordings, monkeypatch):
+    """Each frame passed used to be queued for decoding: a drag across the day showed nothing for 20 s or more,
+    and a click on the slider left a quarter-size frame on screen."""
+    win, _ = window
+    for minute in range(40):
+        _image(recordings.stills / f'col_1-2021-06-07_13-{minute:02d}-01.png', 60 + minute)
+    decoded = []
+    decode = labeler._decode_frame
+
+    def slow_decode(path, reduced):  # as slow, relative to the drag, as a 2021 frame read from a USB drive
+        decoded.append((path.name, reduced))
+        time.sleep(0.05)
+        return decode(path, reduced)
+
+    monkeypatch.setattr(labeler, '_decode_frame', slow_decode)
+    found(monkeypatch, frames=recordings.frames, ramp=recordings.ramp)
+    win.set_videos_folder(recordings.root)
+    pane = win.timelapse_pane
+    assert len(pane.frames) == 44
+    _wait_for_timelapse(pane, 0)
+    shown = []
+    display = pane._display
+    monkeypatch.setattr(pane, '_display', lambda index, *image: (shown.append(index), display(index, *image)))
+
+    def full_size_at(index):
+        return wait_until(lambda: pane.frame_index == index and pane.canvas.pixmap_item.scale() == 1
+                          and pane._want is None and pane.slider.value() == index)
+
+    # A drag decodes only the latest frame (showing those on the way), then the one let go on at full size.
+    decoded.clear()
+    pane.slider.setSliderDown(True)
+    for value in range(1, 44):
+        pane.slider.setSliderPosition(value)
+        QTest.qWait(2)
+    pane.slider.setSliderDown(False)
+    assert full_size_at(43)
+    assert len(decoded) < 10 and decoded[-1] == (pane.frames[43].name, False)
+    # A click on the slider (or an arrow key or wheel step) goes to full size.
+    pane.slider.setValue(20)
+    assert full_size_at(20)
+    # The step buttons go one frame at a time, from the frame being stepped to.
+    for button in [pane.forward_button] * 3 + [pane.back_button]:
+        button.click()
+    assert full_size_at(22)
+    pane.step(-1)
+    assert full_size_at(21)
+    # Playing, a click goes there first and plays on from it.
+    pane.play_button.setChecked(True)
+    assert wait_until(lambda: pane.frame_index >= 23)
+    shown.clear()
+    pane.slider.setValue(5)
+    assert wait_until(lambda: len(shown) >= 3)
+    assert shown[:3] == [5, 6, 7] and pane.timer.isActive()
+    pane.play_button.setChecked(False)
+
+
 def test_off_the_ramp_tables_recordings_spread_through_the_day(window, recordings, monkeypatch):
     win, _ = window
     win.timelapse_check.setChecked(False)
@@ -635,6 +769,89 @@ def test_leaving_recordings_stops_them(window, recordings, monkeypatch):
     win.set_beside('both')
     assert not win.video_area.isVisible() and not any(p.timer.isActive() for p in win._recording_panes())
     assert win.previous_pane.isVisible() and win.next_pane.isVisible()
+
+
+SEEN_IN_TIMELAPSE = [f'seen in timelapse {time} ({phase}, {temperature} \N{DEGREE SIGN}C)' for time, phase, temperature in (
+    ('09:00:01', 'upper cooling', '25.0'), ('11:00:01', 'lower cooling', '10.0'),
+    ('12:00:01', 'lower recovery', '12.0'), ('15:00:01', 'upper recovery', '22.0'))]
+
+
+def test_points_are_placed_on_the_recordings_and_note_where_they_were_seen(window, recordings, monkeypatch):
+    """Ejected larvae are seen in the recordings, not in the median composite, so points go on them too."""
+    win, days = window
+    found(monkeypatch, frames=recordings.frames, ramp=recordings.ramp)
+    win.set_videos_folder(recordings.root)
+    _wait_for_recordings(win, 4)
+    lapse, video = win.timelapse_pane, win.video_panes[1]  # the timelapse, and lower cooling at 11:00:01
+    _wait_for_timelapse(lapse, 0)
+    for canvas in (lapse.canvas, video.canvas):
+        canvas.fit_window()
+    first, second, third = EJECTED_LARVAE_LABELS
+    accept_label(monkeypatch, first)
+    win.set_mode('point')
+    assert lapse.canvas.mode == video.canvas.mode == 'point'
+
+    # A click on the playing timelapse places the point there, stops at that frame and says which it is.
+    lapse.play_button.setChecked(True)
+    assert wait_until(lambda: lapse.frame_index >= 1)
+    click(lapse.canvas, 330, 250)
+    assert not lapse.timer.isActive() and lapse.play_button.text() == 'Play'
+    point = win.shapes[4]
+    assert (point['label'], point['shape_type']) == (first, 'point')
+    assert abs(point['points'][0][0] - 330) < 2 and abs(point['points'][0][1] - 250) < 2  # the composite's pixel
+    assert point['description'] == SEEN_IN_TIMELAPSE[lapse.frame_index]
+    assert point['seen'] == parse_seen(point['description'])  # and as fields, for the table
+    assert point['seen']['view'] == 'timelapse' and point['seen']['time'] == TIMES[lapse.frame_index].replace('-', ':')
+    assert win.canvas.selected == lapse.canvas.selected == video.canvas.selected == [4]  # one selection
+
+    # With the label taken from Labels, a video view adds its recording and frame instead.
+    win.ask_label_action.setChecked(False)
+    win.label_set.labels.append(second)
+    win._fill_label_list()
+    win.label_list.setCurrentItem(next(win.label_list.item(i) for i in range(win.label_list.count())
+                                       if win.label_list.item(i).data(Qt.ItemDataRole.UserRole) == second))
+    click(video.canvas, 60, 270)
+    assert win.shapes[5]['label'] == second
+    assert win.shapes[5]['description'] == 'seen in recording 11:00:01 frame 2/5 (lower cooling, 10.0 \N{DEGREE SIGN}C)'
+    assert win.shapes[5]['seen'] == {'view': 'recording', 'time': '11:00:01', 'frame': 2, 'frames': 5,
+                                     'phase': 'lower_cooling', 'analysis_phase': 'cooling', 'ambient_c': 10.0}
+
+    # Other tools draw only on the composite: on a recording they pan.
+    win.set_mode('circle')
+    click(video.canvas, 300, 200)
+    assert len(win.shapes) == 6
+
+    # In edit mode a point is dragged, relabelled and deleted there; other shapes are left alone.
+    win.set_mode('edit')
+    press(video.canvas, 60, 270)
+    move(video.canvas, 80, 260)
+    release(video.canvas, 80, 260)
+    assert abs(win.shapes[5]['points'][0][0] - 80) < 2 and win.canvas.selected == [5]
+    press(video.canvas, 100, 100)  # the circle's centre: not picked on a recording, so this pans
+    move(video.canvas, 130, 120)
+    release(video.canvas, 130, 120)
+    assert win.shapes[0]['points'] == DAY_ONE_SHAPES[0]['points'] and win.canvas.selected == []
+    accept_label(monkeypatch, third)
+    QTest.mouseDClick(video.canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                      _view_point(video.canvas, *win.shapes[5]['points'][0]))
+    assert win.shapes[5]['label'] == third and win.canvas.selected == [5]
+    win.delete_shapes()
+    assert len(win.shapes) == 5 and video.canvas.selected == lapse.canvas.selected == []
+    win.undo()
+    assert len(win.shapes) == 6 and win.shapes[5]['label'] == third
+
+    # Saved with the colony-day's map like any other point, and still out of the brood map.
+    assert win.save()
+    saved = read_nest_map(days[0])['shapes']
+    assert [s['description'] for s in saved[4:]] == [point['description'], win.shapes[5]['description']]
+    assert [s['seen'] for s in saved[4:]] == [point['seen'], win.shapes[5]['seen']]
+    assert 'Ejected' not in csv_path(days[0]).read_text()
+    # They are listed in the ejected-larvae table beside the colony folders.
+    with open(days[0].parent.parent / 'ejected_larvae.csv', newline='') as handle:
+        rows = list(csv.DictReader(handle))
+    assert [[row[k] for k in ('time_point', 'label', 'seen_in', 'recording_time', 'frame', 'phase')] for row in rows] == [
+        ['1', first, 'timelapse', point['seen']['time'], '', point['seen']['phase']],
+        ['3', third, 'recording', '11:00:01', '2', 'lower_cooling']]
 
 
 # --------------------------------------------------------------------------------------------- opening
