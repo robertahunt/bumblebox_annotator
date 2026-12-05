@@ -13,9 +13,10 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 
 import gui.nest_map_labeler as labeler
-from core.nest_maps import (HISTORY_DIR, Saver, annotated_path, colony_of, csv_path, csv_text, file_status, json_path,
-                            labels_for, list_nest_images, neighbours, read_nest_map, render_annotated,
-                            seeded_map_data, shape_type_for_label)
+from core.nest_maps import (EJECTED_LARVAE_BGR, EJECTED_LARVAE_LABELS, HISTORY_DIR, Saver, annotated_path, colony_of,
+                            csv_path, csv_text, file_status, is_ejected_larvae_label, json_path, labels_for,
+                            list_nest_images, neighbours, read_nest_map, render_annotated, seeded_map_data,
+                            shape_type_for_label)
 
 # One application for the whole module: Qt cannot destroy and recreate it between tests.
 APP = QApplication.instance() or QApplication([])
@@ -91,6 +92,29 @@ def test_csv_rows_match_the_legacy_converter():
     real = {'shapes': [{'label': 'Pupae (circles)', 'group_id': None, 'shape_type': 'circle',
                         'points': [[1444.666666666667, 1589.047619047619], [1499.4285714285716, 1641.4285714285713]]}]}
     assert csv_text(real).splitlines()[1].endswith(',75.78014506114053')
+
+
+def _ejected(label, x, y):
+    return {'label': label, 'points': [[x, y]], 'group_id': None, 'description': '', 'shape_type': 'point',
+            'flags': {}, 'mask': None}
+
+
+def test_ejected_larvae_are_points_kept_out_of_the_csv_with_colours_of_their_own():
+    assert [shape_type_for_label(label) for label in EJECTED_LARVAE_LABELS] == ['point'] * 3
+    assert all(is_ejected_larvae_label(label) for label in EJECTED_LARVAE_LABELS)
+    assert not any(is_ejected_larvae_label(label) for label in ('Larvae (circles)', 'Queen larva (circles)', None))
+    # Not brood in the nest, so not in the brood map, where the analysis would read them as larvae.
+    first, second, third = EJECTED_LARVAE_LABELS
+    data = {'shapes': [_ejected(first, 5.0, 6.0)] + DAY_ONE_SHAPES[:1] + [_ejected(second, 7.0, 8.0),
+                                                                         _ejected(third, 9.0, 9.0)]}
+    assert csv_text(data).splitlines() == ['object index,label,label ID,vertex ID,shape,x,y,radius',
+                                           '1,Pupae (circles),1,1,circle,100.0,100.0,20.0']
+    # The annotated image draws each time in its own colour, none of them a brood colour or the unknown one.
+    colours = list(EJECTED_LARVAE_BGR.values())
+    assert len(set(colours)) == 3 and (255, 0, 255) not in colours
+    image = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
+    drawn = render_annotated(image, [_ejected(label, 60.0 + 80 * k, 60.0) for k, label in enumerate(EJECTED_LARVAE_LABELS)])
+    assert [tuple(int(v) for v in drawn[60, 60 + 80 * k]) for k in range(3)] == colours
 
 
 def test_only_days_of_one_colony_are_neighbours(tmp_path):
@@ -253,6 +277,24 @@ def test_a_double_click_in_point_mode_makes_one_point(window, monkeypatch):
     QTest.mouseDClick(win.canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                       _view_point(win.canvas, 300, 150))
     assert [s['shape_type'] for s in win.shapes[4:]] == ['point']
+
+
+def test_ejected_larvae_are_marked_as_points_saved_in_the_json_and_counted(window, monkeypatch):
+    win, days = window
+    label = EJECTED_LARVAE_LABELS[1]
+    accept_label(monkeypatch, label)
+    win.set_mode('point')
+    for x in (300, 340):
+        click(win.canvas, x, 150)
+    assert [s['label'] for s in win.shapes[4:]] == [label, label]
+    blue, green, red = EJECTED_LARVAE_BGR[label]
+    assert win.color_for(label).getRgb()[:3] == (red, green, blue)
+    counts = {win.label_list.item(i).data(Qt.ItemDataRole.UserRole): win.label_list.item(i).text()
+              for i in range(win.label_list.count())}
+    assert counts[label] == f'{label}  (2)'
+    assert win.save()
+    assert [s['label'] for s in read_nest_map(days[0])['shapes']].count(label) == 2
+    assert 'Ejected' not in csv_path(days[0]).read_text()
 
 
 def test_a_circle_moves_on_the_first_drag_and_resizes_from_its_outline(window):

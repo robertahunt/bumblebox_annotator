@@ -73,7 +73,7 @@ working. Beside each `<name>.png`:
 | File | Written when you save |
 | --- | --- |
 | `<name>.json` | LabelMe shapes. Other keys (version, flags, the embedded image) are kept. A map saved without changes is rewritten byte for byte. |
-| `<name>.csv` | Brood-map rows: one per circle or point, one per polygon vertex. They match the LabelNests "Convert all JSON files to CSV" output byte for byte. On by default (**File > Write CSV When Saving**). |
+| `<name>.csv` | Brood-map rows: one per circle or point, one per polygon vertex. They match the LabelNests "Convert all JSON files to CSV" output byte for byte, except that [ejected larvae](#ejected-larvae) are left out. On by default (**File > Write CSV When Saving**). |
 | `<name>_annotated.png` | The image with every shape and a legend, in the LabelNests colours. On by default (**File > Write Annotated Image When Saving**). |
 
 Before the first save in a session overwrites a JSON or CSV, its previous version is
@@ -273,6 +273,41 @@ Ctrl+F fits the window and Ctrl+Shift+F fits the width. The tick boxes in **Labe
 edited (also **View > Show Shapes**, Ctrl+H) hides every shape on it, to see the
 composite alone. **View > Fill Shapes** and **Brightness and Contrast...** change only
 the display. F1 lists every shortcut.
+
+## Ejected larvae
+
+Ejected larvae are marked as points, separately at three times of the cold ramp, so the
+count at each time can be compared (added 2026-12-05). The `2021_vosnesenskii` labelmerc
+has three point labels for them:
+
+| Label | Time | Colour |
+| --- | --- | --- |
+| `Ejected larvae 1, start of cooling (points)` | the ramp start | cyan |
+| `Ejected larvae 2, end of cooling / start of recovery (points)` | the coldest time | yellow |
+| `Ejected larvae 3, end of recovery (points)` | the return to 27 °C | deep pink |
+
+These are the analysis's ramp boundaries: cooling runs from the ramp start to the coldest
+time, and recovery from the coldest time to the return to 27 °C.
+
+- To see each time, choose **This day's recordings** beside the image and pick, in a
+  video view's phase list:
+  - for the start of cooling, the first recording of **Upper cooling**;
+  - for the end of cooling, the last recording of **Lower cooling**;
+  - for the end of recovery, the last recording of **Upper recovery**.
+- With the point tool (P), mark every ejected larva visible at that time with that
+  time's label. A larva still lying there at a later time is marked again with the later
+  label. With **Ask for a Label After Each Shape** off, every point takes the label
+  selected in **Labels**.
+- **Labels** shows how many of each are on the image. Untick the other two to see one
+  time alone.
+- They are saved in the `.json` and drawn in the annotated image in the colours above.
+  They are left out of the `.csv`: they are not brood in the nest, and the analysis
+  reads every label with "larva" in it as larvae. Any label beginning "Ejected" is left
+  out (`core.nest_maps.is_ejected_larvae_label`). LabelNests' own JSON-to-CSV
+  conversion still includes them.
+- The original labelmerc is kept in the project's
+  `Composite Nest Images/.nest_map_history/`. `verify_project` reports the labelmerc
+  as changed.
 
 ## Differences from LabelNests and LabelMe
 

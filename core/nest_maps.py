@@ -6,6 +6,7 @@ analysis (BuzzAnalysis/nest_labeling.py) keep reading them. Beside each image ``
 - ``<name>.json``: LabelMe shapes, saved with ``json.dumps(data, indent=2)`` as LabelMe does, so an
   unchanged file is rewritten byte for byte and other keys (version, flags, imageData) are kept;
 - ``<name>.csv``: one row per circle or point and one per polygon vertex, in the brood-map columns;
+  ejected-larvae points are left out, since they are not brood in the nest (``EJECTED_LARVAE_LABELS``);
 - ``<name>_annotated.png``: the image with every shape drawn and a legend.
 
 Before a file is first overwritten in a labeling session, its previous version is copied into
@@ -68,6 +69,18 @@ ANNOTATED_COLORS_BGR = {
     'Calibration A->B (line)': (0, 255, 0),
 }
 UNKNOWN_LABEL_BGR = (255, 0, 255)
+
+# Ejected larvae seen at three times of the cold ramp, marked as points (owner's request, 2026-12-05).
+# The second time is the coldest: the end of cooling and the start of recovery.
+EJECTED_LARVAE_LABELS = (
+    'Ejected larvae 1, start of cooling (points)',
+    'Ejected larvae 2, end of cooling / start of recovery (points)',
+    'Ejected larvae 3, end of recovery (points)',
+)
+# Their colours, on screen and in the annotated image (OpenCV BGR): cyan, yellow, deep pink. Bright, so the dots
+# show on pale wax and dark brood alike, and unlike the green egg dots.
+EJECTED_LARVAE_BGR = dict(zip(EJECTED_LARVAE_LABELS, ((255, 255, 0), (0, 230, 255), (128, 0, 255))))
+ANNOTATED_COLORS_BGR.update(EJECTED_LARVAE_BGR)
 
 # Shape types LabelMe can draw, in its menu order.
 SHAPE_TYPES = ('polygon', 'rectangle', 'circle', 'line', 'point', 'linestrip')
@@ -251,6 +264,11 @@ def labels_for(folder):
     return read_labels_file(path) if path else LabelSet()
 
 
+def is_ejected_larvae_label(label):
+    """True for a label of ejected larvae, such as "Ejected larvae 1, start of cooling (points)"."""
+    return str(label).strip().lower().startswith('ejected')
+
+
 def shape_type_for_label(label):
     """The shape a label's name asks for, such as circle for "Larvae (circles)", or None."""
     text = label.lower()
@@ -319,12 +337,16 @@ def seeded_map_data(previous, image, size):
 # ---------------------------------------------------------------------------------------- outputs
 
 def csv_rows(data):
-    """Brood-map rows, exactly as the 2021 analysis converter writes them."""
+    """Brood-map rows, exactly as the 2021 analysis converter writes them.
+
+    Ejected larvae are left out: they are not brood in the nest, and the analysis reads every label with
+    "larva" in it as larvae. Object indices still count every shape, as in the JSON.
+    """
     rows = []
     for object_index, shape in enumerate(data.get('shapes', [])):
         label, shape_type = shape.get('label'), shape.get('shape_type')
         label_id, points = shape.get('group_id'), shape.get('points', [])
-        if shape_type not in CSV_SHAPES:
+        if shape_type not in CSV_SHAPES or is_ejected_larvae_label(label):
             continue
         if shape_type == 'circle':
             if len(points) < 2:
