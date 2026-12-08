@@ -301,8 +301,13 @@ in batches of 10, gets worse. This points strongly to batch size but does not
 prove it, because the June model also differs in image size, training frames and
 augmentation (mosaic 0.1). To test it, train at 1920 with a batch size of 8 to
 10 on the current frames. Full resolution runs at a batch size of 1 to fit in
-memory, so it carries the same handicap. Until a better model exists, the June model
-(`models/bee_segmentation_june23`) finds the most bees; run it with
+memory, so it carries the same handicap. The June model
+(`models/bee_segmentation_june23`) and the first run with fixed mask targets,
+`bee_segmentation_newcode_dec33` (1920, batch size 12; see
+[below](#the-first-run-with-the-fixed-mask-targets-december-2026)), find the most
+bees. On 2026 BumbleBox validation frames no model trained on, June finds about
+1% more; on unseen 2021 frames the newer one finds as many. The newer one outlines
+bees more closely on both. Run either with
 **Current-frame input** on **Model default**.
 
 #### Mask scores at full size (December 2026)
@@ -391,6 +396,231 @@ training and validation is now the same as before full-size scoring. A run resum
 checkpoint saved before this change compares new full-size fitness with a
 best fitness scored the old way, so its `best.pt` may not update until the new
 scores pass the old best.
+
+#### Panoptic quality and the models a run keeps (December 2026)
+
+Ultralytics picks `best.pt` by its fitness, box plus mask mAP50-95, and that
+ranking misled twice: its average precision credits a model for bees it never
+finds (above, the November model over the June model), and mask mAP on the
+quarter-size grid ranked nov305 above June although its full-size masks were
+worse. Mask training now also scores **panoptic quality** each epoch
+(`training/panoptic_quality.py`), from what **Run on Current Frame** keeps:
+
+- detections at confidence 0.5 or higher after NMS at IoU 0.5, one class per box,
+  as the app's prediction runs it (validation's own NMS, at confidence 0.001 and
+  IoU 0.7, is kept for mAP);
+- each predicted mask drawn at the frame's own size, as for the mask scores above;
+- predictions matched one-to-one to annotated objects of the same class at mask
+  IoU above 0.5. Predicted masks can overlap, and so can annotated ones, so a bee
+  could clear the threshold with two detections; the assignment is explicit (the
+  most pairs, then the highest total IoU), and the second detection is false.
+
+Matched pairs are bees found (TP), unmatched detections false bees (FP), unmatched
+annotations missed bees (FN). SQ is the mean IoU of the found bees (how well they
+are outlined), RQ = TP / (TP + FP/2 + FN/2) (how well bees are found, an F1 score),
+and PQ = SQ x RQ. With several classes (brood), each class is scored alone and the
+values averaged. A worked example: on one frame with three bees, a detection
+matching the first exactly (IoU 1), one over the second at IoU 2/3, one false
+detection and the third bee missed give SQ 0.833, RQ 0.667 and PQ 0.556.
+
+The scores are computed per 2021 colony and then averaged over colonies, so a
+colony with many validation frames does not outweigh one with few. The colony
+comes from the video name (`col_15-...`, `EVAL_VAL__..._col_12-...`). Videos with no
+colony in their name each count as their own group, and frames whose video is not
+recorded in their label file (exports made before this change) as one group. In
+2026_CV4E's validation split on 6 December 2026 that made 6 colony groups (12, 15,
+36, 40, 41, 44) and 66 single-video groups (the 2019 `colPos`, `bumblebox-NN` and
+`workerNN` videos), so PQ there is mostly an average over those videos. SQ, RQ and
+PQ are each averaged, so the mean PQ need not equal mean SQ x mean RQ. PQ, SQ, RQ
+and the bees found, false and missed (totals over all validation frames) are
+written to `results.csv`. Scoring them adds a second, smaller set of full-size
+masks per frame to validation; no timing on the real frames has been measured yet.
+
+**Validation frames with boxes only.** The segmentation export has always left out
+any bee without a mask, and any frame left with none, since the first mask trainer
+(April 2026). Frames annotated with boxes alone therefore never reached training or
+validation: in 2026_CV4E in December 2026, 125 of the 165 validation frames with
+bees (2,514 bees, mostly 2026 BumbleBox recordings and six 2021 frames of colonies
+40, 41 and 44). The export now writes such validation frames to
+`yolo_format/images/val_boxes` and `labels/val_boxes` and names them in
+`dataset.yaml` (`val_boxes`); training frames with boxes only are still left out.
+After each epoch's validation the model runs on them as **Run on Current Frame**
+runs it: the frame resized and padded as the app's prediction does (validation's
+own padding is half a stride wider, which moves a few detections across 0.5),
+confidence 0.5, NMS IoU 0.5, one class per box. Each detection, most confident
+first, takes at most one annotated box of its class that it overlaps at box IoU 0.5
+or more. The bees found, false and missed go into `results.csv`
+(`metrics/box_only_found_conf0.5(B)` and the like), a chart and rows of the
+training window, the log, `saved_models.json` and `model_comparison.csv`. They do not
+choose `best.pt` or `best_pq.pt`, and early stopping does not watch them. On the
+NVIDIA computer the 125 frames take about 3 seconds per epoch. With the saved
+models, these counts match a separate scoring through Ultralytics' `predict` within
+one bee (June 2,400 found and 75 false; the first fixed-target run's `best.pt` 2,371
+and 62, against 2,370 and 63). A frame with some bees masked and others boxed only
+is still exported as a mask frame with the boxed bees left out, so they count as
+background in training and as false detections in validation; 2026_CV4E's
+validation split has none.
+
+PQ at the app's settings for June, nov305 and the first run with the fixed mask
+targets is in [the next section](#the-first-run-with-the-fixed-mask-targets-december-2026). On instance-focused
+crops, where only one bee per crop is annotated, other bees in a crop count as
+false, as they already do for mAP.
+
+**What a run keeps.** The weights folder holds:
+
+| File | Which epoch | Optimizer state |
+|---|---|---|
+| `best.pt` | highest fitness (box + mask mAP50-95), chosen as Ultralytics does | yes |
+| `best_pq.pt` | highest PQ | yes |
+| `last.pt` | the latest, to resume from | yes |
+| `snapshot_epochNNN.pt` | with 5 snapshots: 20, 40, 60, 80% of the epochs and the last epoch trained | no |
+
+As with `best.pt`, a later epoch with an equal score replaces `best_pq.pt`. The app
+still offers `best.pt` after training; when `best_pq.pt` is from another epoch, the
+question also offers **Load best_pq.pt**. A full checkpoint of yolov8s-seg is about
+146 MB, a snapshot about 48 MB, so with the default 5 snapshots a run keeps about
+680 MB (before, about 290 MB), and the training window shows the run's current
+total. **Snapshots** in the training dialog sets how many (0 to 10). Early stopping,
+by default, waits until neither fitness nor PQ has improved for **Patience**
+epochs; **Early Stopping** can make it wait for fitness alone (as Ultralytics) or
+PQ alone.
+
+`weights/saved_models.json` records each kept file's epoch, why it was kept, its
+size and that epoch's validation scores, with PQ, SQ, RQ and the counts for each
+colony. The saved weights are exactly the ones validated that epoch, so these are
+their scores. At the end of training, `model_comparison.csv` in the run folder and
+the training log list the files side by side: epoch, size, box and mask mAP50-95,
+fitness, PQ, SQ, RQ, bees found, false and missed, and PQ per colony.
+
+#### The first run with the fixed mask targets (December 2026)
+
+`bee_segmentation_newcode_dec33` was trained on the Mac after the mask-target
+fix, from the standard pretrained weights: 1920 pixels, batch size 12, learning
+rate 0.001, mosaic 0, patience 100. It ran 652 epochs in about 96 hours (9.7
+minutes an epoch) and saved epoch 552 as `best.pt`. It validated on the 25 Nov
+frames: the training validator reproduces its epoch-552 scores exactly, so
+`best.pt` was chosen on these 40 frames.
+
+Measured on the NVIDIA computer at **Run on Current Frame** settings (confidence
+0.5, NMS IoU 0.5, 1920 pixels, masks at full size) on the 25 Nov validation frames
+(40 frames, 846 bees):
+
+| Model | Bees found | Missed | False | Mean mask IoU | IoU 0.9 or more | PQ | Mask AP50-95 | Mask centre minus annotation |
+|---|---|---|---|---|---|---|---|---|
+| New run, `best.pt` (epoch 552) | **793** | 53 | 20 | 0.8662 | **41%** | **0.8281** | **0.703** | −1.0, −0.9 px |
+| New run, `last.pt` (epoch 652) | 782 | 64 | 24 | **0.8665** | 40% | 0.8193 | 0.690 | −0.7, −1.0 px |
+| June | 789 | 57 | 20 | 0.8565 | 33% | 0.8125 | 0.683 | −1.5, −0.3 px |
+| nov305 | 785 | 61 | 23 | 0.8347 | 12% | 0.7913 | 0.634 | +2.7, +2.3 px |
+
+Bees found, missed and false are counted by box overlap, as in the tables
+above. PQ uses mask overlap, one-to-one, pooled over the 40 frames. Mask AP50-95
+is COCO's, from detections down to confidence 0.05. June and nov305 give the same
+counts and IoU as when they were first measured.
+
+- **The masks sit on the annotations.** The new run's masks are about 1 px up
+  and left of the annotations, about as June's are, so the fix reached this run.
+  nov305, trained before it, still sits 2.7 px right and 2.3 px down.
+- **It outlines bees better than June:** mean IoU 0.8662 against 0.8565, and 41% of
+  bees at IoU 0.9 or more against 33%. `last.pt`, which was not chosen on these
+  frames, gives the same, so this is not an effect of choosing the epoch.
+- **It is not under-confident.** 13 of the bees it missed had a detection below
+  confidence 0.5, against 31 for June.
+- **At finding bees it does not beat June.** 793 against 789 here is less than the
+  difference between its own `best.pt` and `last.pt` (793 against 782), and
+  `best.pt` was chosen on these frames. On the larger set of box-only validation
+  frames below, June finds slightly more. On the six 2021 frames outside this set
+  (colonies 40, 41 and 44; 177 bees, boxes only) it found 172 with 7 false,
+  June 172 with 8 and nov305 170 with 4. On all thirteen 2021 frames (449 bees;
+  seven are in the 25 Nov set) it found 426 with 12 false, June 421 with 17 and
+  nov305 423 with 10.
+- The training validator, scoring masks at full size, gives mask mAP50-95 0.754
+  on the 25 Nov frames, against 0.713 for June and 0.681 for nov305.
+- Its validation mask loss fell to about 1.36 near epoch 220, then rose to 1.6 by
+  epoch 552, as nov305's did after epoch 100. June's stayed near 1.33. Its
+  full-size masks at epochs 552 and 652 are still the best measured, but an epoch
+  near 200 may have been as good in less than half the time. The snapshots
+  training now keeps would show whether it was.
+
+Colony 15's evaluation frame
+(`EVAL_VAL__15_CTL_recovery_16C__col_15-2021-06-12_17-04-01`, used above) has 23
+bees annotated and about 14 more that are not, mostly in the cluster at lower
+centre. All three models detect them (12 to 15 false detections each; the new
+run's are at confidence 0.66 to 0.95), so this frame understates precision until
+its annotations are finished.
+
+The 25 Nov set is every masked validation frame 2026_CV4E has (checked 7 December
+2026): 40 of the 165 validation frames with bees. The other 125 frames (2,514
+bees, mostly 2026 BumbleBox recordings) have boxes only, and the segmentation
+export leaves out frames with no masks, so re-exporting would give the same
+validation set. Only masking more validation frames makes it larger.
+
+No segmentation model was trained on those 125 box-only frames or had its epoch
+chosen on them, so they are a fairer test of finding bees. At the same settings,
+with a bee found when a box overlaps its annotated box at IoU 0.5 or more:
+
+| Model | Bees found (of 2,514) | Missed | False | Box AP50 | Missed lone bees (of 729) |
+|---|---|---|---|---|---|
+| New run, `best.pt` (epoch 552) | 2,370 (94.3%) | 144 | 63 | 0.944 | 21 |
+| New run, `last.pt` (epoch 652) | 2,356 (93.7%) | 158 | **60** | 0.943 | 18 |
+| June | **2,400 (95.5%)** | **114** | 75 | **0.965** | **12** |
+| nov305 | 2,362 (94.0%) | 152 | 72 | 0.955 | 26 |
+
+- **June finds 30 more bees than `best.pt`.** Resampling the 56 videos gives a
+  95% range of 4 to 58, so the lead is small but real. The 12 extra false
+  detections are within noise (−7 to 31). The lead stays at a looser match (IoU
+  0.3: 2,427 against 2,399), and both models' boxes fit the annotated boxes
+  equally well (mean IoU 0.850 and 0.852), so it is not about box shape.
+- **A third of the gap is lone, clearly visible bees in two BumbleBox-07
+  recordings** (25 Feb 17:50 and 27 Feb 13:30): on 13 frames from 25 to 27
+  February, `best.pt` finds 184 of 206 bees, June 194. In one frame (`frame_000080`
+  of `bumblebox-07_2026-02-25_17_50_03`) it finds 8 of 16 bees and June 15; six
+  of the bees it misses are tagged and standing apart on the tray. On BumbleBox-07 frames from 20 to 24 February the
+  two are level. Most of the rest of the gap is in tight clusters on
+  BumbleBox-15 and -18, where the annotated boxes themselves are less certain.
+- **Where these labels came from:** 2,361 of the 2,514 boxes are predictions of
+  a box model (`yolo_bbox`, confidence 0.50 to 0.91) that the annotators kept;
+  153 were drawn by hand. They fit `bee_bbox_june27`'s boxes more closely
+  than any segmentation model's (mean IoU 0.888 against 0.85), and that model
+  was trained four days after June, so June may be favoured where a bee is
+  ambiguous. The lone bees above are not ambiguous.
+
+**2021 frames no model trained on.** Every annotated 2021 frame outside the
+training split (checked 8 December 2026): the 13 in the exported validation split
+(colonies 12, 15, 36, 40, 41 and 44), plus three that automatic intake holds out of
+the export as unreviewed student work: colony 15's two evaluation videos (frame 0
+of `COLD_CROWDING__15_CTL_recovery__col_15-2021-06-12_16-36-01` and of
+`EVAL_VAL__15_CTL_recovery_16C__col_15-2021-06-12_17-04-01`) and frame 0 of
+`col_42-2021-07-19_10-10-01`, a training-split video that has never been exported.
+I found no other unseen 2021 bee annotations: the test split has none, and the
+students' latest uploads hold no 2021 frame the project lacks. That makes 16 frames and 533
+bees from seven colonies, 10 frames (356 bees) with masks:
+
+| Model | Bees found (of 533) | Missed | False | Mean mask IoU | IoU 0.9 or more | PQ |
+|---|---|---|---|---|---|---|
+| New run, `best.pt` (epoch 552) | **509** | **24** | 36 | **0.855** | 19% | 0.786 |
+| New run, `last.pt` (epoch 652) | **509** | **24** | **34** | 0.853 | **20%** | **0.791** |
+| June | 503 | 30 | 42 | 0.843 | 13% | 0.765 |
+| nov305 | 505 | 28 | 36 | 0.828 | 3% | 0.759 |
+
+Mask IoU and PQ are over the 356 masked bees, PQ pooled over the frames.
+
+- On 2021 frames the new run finds at least as many bees as June in six of the
+  seven colonies (colony 41: 40 against 41), and outlines them better in every
+  colony with masks. Six bees in 533 is too few to call a difference in finding
+  bees; the masks are consistently better.
+- Seven of the masked frames are in the 25 Nov set, on which `best.pt` was chosen,
+  but `last.pt` gives the same counts. The validation export of June's old project
+  (August 2026) holds one of these frames (`col_40-2021-06-26_12-52-01`, frame 0).
+- Most of the false detections are on colony 15's three frames: 24 to 26 for every
+  model, so most are likely bees without annotations. The evaluation frame among
+  them is known to lack about a dozen (above). Without colony 15: 11 false for
+  `best.pt`, 10 for `last.pt`, 18 for June, 10 for nov305.
+- Where June leads is the 2026 BumbleBox frames above, not 2021.
+
+The new run differs from June in more than its mask targets: its training
+frames, batch size (12 against 10), and augmentation (no mosaic, mixup,
+copy-paste or erasing; June used 0.1, 0.05, 0.05 and 0.05). Which of these
+costs the lone BumbleBox-07 bees is not known.
 
 ## 4. Install Application Dependencies
 

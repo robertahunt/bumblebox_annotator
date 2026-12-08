@@ -18,11 +18,13 @@ from ultralytics.data.augment import RandomHSV
 from ultralytics.data.base import BaseDataset
 from ultralytics.data.dataset import YOLODataset
 from ultralytics.models.yolo.detect import DetectionValidator
-from ultralytics.utils import ops
+from ultralytics.utils import nms, ops
 from ultralytics.utils.torch_utils import unwrap_model
 
 from core.coco_masks import encode_mask, segmentation_rle
+from training.epoch_metrics import APP_CONFIDENCE
 from training.full_resolution_masks import FrameMasks, mask_iou_at_frame_size, scoring_device
+from training.panoptic_quality import APP_NMS_IOU, PanopticTally, group_of
 from training.precision import PrecisionSegmentationTrainer, PrecisionSegmentationValidator, require_finite
 
 
@@ -42,9 +44,13 @@ def mask_record(mask, class_id=0):
     }
 
 
-def write_mask_labels(path, shape, instances):
+def write_mask_labels(path, shape, instances, video=None):
+    """video: the frame's video name, kept so validation can score each colony (training/panoptic_quality.py)."""
+    record = {'format': MASK_FORMAT, 'shape': list(shape), 'instances': instances}
+    if video:
+        record['video'] = str(video)
     with Path(path).open('w') as stream:
-        json.dump({'format': MASK_FORMAT, 'shape': list(shape), 'instances': instances}, stream)
+        json.dump(record, stream)
 
 
 def raster_training_options():
@@ -238,10 +244,12 @@ class RasterMaskDataset(BaseDataset):
         pass  # No polygon-only mixing is used in this dataset.
 
 
-def build_raster_dataset(args, img_path, batch, data, mode, stride=32):
+def build_raster_dataset(args, img_path, batch, data, mode, stride=32, dataset=None):
+    """dataset: the class to build, RasterMaskDataset unless given (box-only frames use a subclass)."""
+    dataset = dataset or RasterMaskDataset
     if data.get('mask_format') != MASK_FORMAT:
         raise ValueError('Re-export training data with BumbleBox before using the raster trainer')
-    return RasterMaskDataset(
+    return dataset(
         img_path=img_path, imgsz=args.imgsz, batch_size=batch,
         augment=mode == 'train', hyp=args, rect=mode == 'val', cache=False,
         single_cls=args.single_cls, stride=stride, pad=0.0 if mode == 'train' else 0.5,
@@ -255,14 +263,49 @@ class RasterSegmentationValidator(PrecisionSegmentationValidator):
     Mask precision, recall and mAP, and so the fitness that chooses best.pt, come from comparing each predicted
     mask, drawn as Run on Current Frame draws it, with the annotated mask at the frame's size, instead of on
     Ultralytics' prototype grid a quarter of the network input across.
+
+    It also scores panoptic quality at the app's settings (training/panoptic_quality.py): the same masks, but only
+    the detections Run on Current Frame keeps (confidence APP_CONFIDENCE, NMS IoU APP_NMS_IOU, one class per box),
+    matched one-to-one at IoU above 0.5 and averaged over 2021 colonies. Its values are added to the validation
+    results (and so to results.csv); `panoptic` keeps each colony's own values from the latest pass.
+
+    During training it also counts the objects found, false and missed on the validation frames that have boxes
+    only (training/box_only_frames.py), when dataset.yaml names them.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.frame_masks = {}  # label file -> FrameMasks, read once per run
+        self.panoptic = None  # PanopticResults of the latest validation pass
+        self.box_only = None  # BoxOnlyFrames, read at the first validation in training
+        self.box_only_checked = False
+
+    def __call__(self, trainer=None, model=None):
+        results = super().__call__(trainer=trainer, model=model)
+        if trainer is None:
+            return results
+        from training.box_only_frames import BoxOnlyFrames  # it builds on this module
+
+        validated = trainer.ema.ema or trainer.model
+        if not self.box_only_checked:
+            self.box_only_checked = True
+            self.box_only = BoxOnlyFrames.for_validator(self, validated)
+        if self.box_only is None:
+            return results
+        counts = self.box_only.count(validated, self.device, self.nc, end2end=getattr(self, 'end2end', False))
+        return {**results, **counts}
 
     def build_dataset(self, img_path, mode='val', batch=None):
         return build_raster_dataset(self.args, img_path, batch, self.data, mode, self.stride)
+
+    def init_metrics(self, model):
+        super().init_metrics(model)
+        self.panoptic_tally = PanopticTally()
+
+    def get_stats(self):
+        stats = super().get_stats()
+        self.panoptic = self.panoptic_tally.results()
+        return {**stats, **self.panoptic.metrics()}
 
     def postprocess(self, preds):
         # As SegmentationValidator.postprocess (8.4.16), keeping the batch's prototypes and each detection's mask
@@ -271,6 +314,7 @@ class RasterSegmentationValidator(PrecisionSegmentationValidator):
         require_finite(preds, 'validation predictions')
         proto = preds[0][1] if isinstance(preds[0], tuple) else preds[1]
         self.protos = proto
+        self.app_predictions = self._app_predictions(preds[0])
         outputs = DetectionValidator.postprocess(self, preds[0])
         imgsz = [4 * x for x in proto.shape[2:]]
         for index, pred in enumerate(outputs):
@@ -284,29 +328,57 @@ class RasterSegmentationValidator(PrecisionSegmentationValidator):
                                          dtype=torch.uint8, device=pred['bboxes'].device))
         return outputs
 
+    def _app_predictions(self, raw):
+        """The detections Run on Current Frame keeps, per image: NMS as its predict() runs it.
+
+        Ultralytics' NMS rewrites the boxes of the tensor it is given in place, so it gets a copy here and the
+        validation's own NMS (confidence 0.001, IoU 0.7, every class above it per box) still sees the original.
+        """
+        raw = raw[0] if isinstance(raw, (list, tuple)) else raw
+        outputs = nms.non_max_suppression(
+            raw.clone(), APP_CONFIDENCE, APP_NMS_IOU, nc=self.nc, multi_label=False,
+            agnostic=bool(self.args.single_cls or self.args.agnostic_nms), max_det=self.args.max_det,
+            end2end=getattr(self, 'end2end', False))
+        return [{'bboxes': x[:, :4], 'cls': x[:, 5] * 0 if self.args.single_cls else x[:, 5],
+                 'coefficients': x[:, 6:]} for x in outputs]
+
     def _prepare_batch(self, si, batch):
         prepared = super()._prepare_batch(si, batch)
         prepared['instance_index'] = batch['instance_index'][si]
         prepared['image'] = si  # which of self.protos belongs to this image
         return prepared
 
-    def _process_batch(self, preds, batch):
-        tp = DetectionValidator._process_batch(self, preds, batch)
-        if batch['cls'].shape[0] == 0 or preds['cls'].shape[0] == 0:
-            tp['tp_m'] = np.zeros((preds['cls'].shape[0], self.niou), dtype=bool)
-            return tp
+    def _frame(self, batch):
         sidecar = str(label_sidecar(batch['im_file']))
         if sidecar not in self.frame_masks:
             self.frame_masks[sidecar] = FrameMasks.read(sidecar)
         frame = self.frame_masks[sidecar]
         if frame.shape != tuple(int(v) for v in batch['ori_shape']):
             raise ValueError(f"Raster label/image shape mismatch: {batch['im_file']}")
+        return frame
+
+    def _process_batch(self, preds, batch):
+        tp = DetectionValidator._process_batch(self, preds, batch)
+        frame = self._frame(batch)
         proto = self.protos[batch['image']]
         device = scoring_device(proto.device)  # the CPU on a Mac: see scoring_device
-        layers, areas = frame.targets(batch['instance_index'], device)
-        iou = mask_iou_at_frame_size(proto.to(device), preds['coefficients'].to(device),
-                                     preds['bboxes'].to(device), layers, areas, batch['ratio_pad'], batch['imgsz'])
-        tp['tp_m'] = self.match_predictions(preds['cls'], batch['cls'], iou.to(proto.device)).cpu().numpy()
+        targets = batch['cls'].shape[0]
+        layers, areas = frame.targets(batch['instance_index'], device) if targets else (None, None)
+
+        def frame_iou(detections):
+            if not targets or not detections['cls'].shape[0]:
+                return torch.zeros((targets, detections['cls'].shape[0]), device=device)
+            return mask_iou_at_frame_size(proto.to(device), detections['coefficients'].to(device),
+                                          detections['bboxes'].to(device), layers, areas, batch['ratio_pad'],
+                                          batch['imgsz'])
+
+        if not targets or not preds['cls'].shape[0]:
+            tp['tp_m'] = np.zeros((preds['cls'].shape[0], self.niou), dtype=bool)
+        else:
+            tp['tp_m'] = self.match_predictions(preds['cls'], batch['cls'], frame_iou(preds).to(proto.device)).cpu().numpy()
+        app = self.app_predictions[batch['image']]
+        self.panoptic_tally.add_frame(group_of(frame.video, batch['im_file']), frame_iou(app).cpu().numpy(),
+                                      batch['cls'].cpu().numpy(), app['cls'].cpu().numpy())
         return tp
 
 

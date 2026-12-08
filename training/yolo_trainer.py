@@ -175,6 +175,7 @@ class YOLOTrainingWorker(QThread):
         # Convert train and val sets (processing multiple JSON files)
         model_type = self.config.get('model_type', 'bee')
         self.unclear_brood_frames = {'train': [], 'val': []}
+        self.box_only_frames = 0
         train_count = sum(self._coco_to_yolo(json_file, yolo_dir, 'train', model_type) for json_file in train_jsons)
         val_count = sum(self._coco_to_yolo(json_file, yolo_dir, 'val', model_type) for json_file in val_jsons)
         unclear = self.unclear_brood_frames
@@ -207,12 +208,19 @@ class YOLOTrainingWorker(QThread):
             'nc': len(training_categories(model_type)),
             'mask_format': 'bumblebox-coco-rle-v1',
         }
+        if self.box_only_frames:
+            from training.box_only_frames import BOX_ONLY_SPLIT
+            yaml_content[BOX_ONLY_SPLIT] = f'images/{BOX_ONLY_SPLIT}'
         
         with open(dataset_yaml, 'w') as f:
             yaml.dump(yaml_content, f, default_flow_style=False)
         
-        self.stage_update.emit(f"Dataset prepared for {model_type.upper()} model: {train_count} train, {val_count} val")
-        
+        prepared = f"Dataset prepared for {model_type.upper()} model: {train_count} train, {val_count} val"
+        if self.box_only_frames:
+            prepared += (f", and {self.box_only_frames} validation frames with boxes only (objects found there "
+                         "are counted each epoch)")
+        self.stage_update.emit(prepared)
+
         return yolo_dir, dataset_yaml
         
     def _coco_to_yolo(self, coco_json_path, output_dir, split='train', model_type='bee'):
@@ -224,6 +232,7 @@ class YOLOTrainingWorker(QThread):
             split: 'train' or 'val'
             model_type: Category key (including 'nectar'), or 'brood' for all brood stages.
         """
+        from training.box_only_frames import BOX_ONLY_SPLIT, box_instance, write_box_labels
         from training.raster_masks import mask_record, write_mask_labels
 
         with open(coco_json_path, 'r') as f:
@@ -356,14 +365,30 @@ class YOLOTrainingWorker(QThread):
                 if unclear is not None and unclear.any():
                     _grey_out(dst_img_path, unclear)
                     unclear_frames.setdefault(split, []).append(img_info['file_name'])
-                write_mask_labels(label_file, (img_height, img_width), instances)
+                write_mask_labels(label_file, (img_height, img_width), instances, video=video_name)
                 converted_count += 1
-            else:
-                # Remove copied image if no segmentation annotations
-                # (image may have only bbox-only annotations or no annotations at all)
-                if dst_img_path.exists():
-                    dst_img_path.unlink()
-            
+                continue
+            # A validation frame whose objects have boxes only is kept apart, for counting the objects each
+            # model finds (training/box_only_frames.py). Elsewhere, and with no boxes either, it is left out.
+            boxes = []
+            if split == 'val':
+                for ann in annotations:
+                    if ann.get('category_id') in target_classes and ann.get('bbox'):
+                        box = box_instance(ann['bbox'], target_classes[ann['category_id']], img_width, img_height)
+                        if box is not None:
+                            boxes.append(box)
+            if boxes:
+                box_images = output_dir / 'images' / BOX_ONLY_SPLIT
+                box_labels = output_dir / 'labels' / BOX_ONLY_SPLIT
+                box_images.mkdir(parents=True, exist_ok=True)
+                box_labels.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dst_img_path), str(box_images / unique_filename))
+                write_box_labels(box_labels / label_file.name, (img_height, img_width), boxes, video=video_name,
+                                 frame=original_name)
+                self.box_only_frames = getattr(self, 'box_only_frames', 0) + 1
+            elif dst_img_path.exists():
+                dst_img_path.unlink()
+
         return converted_count
         
     def _backup_current_model(self):
@@ -452,6 +477,10 @@ class YOLOTrainingWorker(QThread):
             "Paired affine/flips and color augmentation enabled; mosaic, mixup, "
             "copy-paste, cutmix and perspective disabled."
         )
+        from training.saved_models import configured_trainer
+        trainer, note = configured_trainer(RasterSegmentationTrainer, self.config,
+                                           training_params['epochs'], training_params['patience'])
+        self.stage_update.emit(note)
         if start:
             # The default warm-up starts the bias learning rate at 0.1, a jolt that suits fresh
             # weights but undoes some of what a trained model learned. Keep it at the run's rate.
@@ -477,7 +506,7 @@ class YOLOTrainingWorker(QThread):
         try:
             # Train
             with assign_targets_on_cpu():
-                results = model.train(trainer=RasterSegmentationTrainer, **training_params)
+                results = model.train(trainer=trainer, **training_params)
 
             # Return best model path
             best_model_path = output_dir / training_name / 'weights' / 'best.pt'

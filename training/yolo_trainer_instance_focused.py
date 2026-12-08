@@ -302,7 +302,7 @@ class YOLOTrainingWorkerInstanceFocused(QThread):
                 
                 # Save label (ONLY the primary instance)
                 label_path = output_label_dir / label_filename
-                write_mask_labels(label_path, final_mask.shape, [instance])
+                write_mask_labels(label_path, final_mask.shape, [instance], video=video_name)
                 
                 crop_count += 1
         
@@ -447,6 +447,11 @@ class YOLOTrainingWorkerInstanceFocused(QThread):
                             if hasattr(seg_metrics, 'map'):
                                 self.current_metrics['Mask_IoU@0.5:0.95'] = float(seg_metrics.map)
                     
+                    # Panoptic quality at the app's settings (training/panoptic_quality.py), for the PQ charts
+                    panoptic = getattr(validator, 'panoptic', None)
+                    if panoptic is not None:
+                        self.current_metrics.update(panoptic.metrics())
+
                     # Also track box metrics for reference
                     if hasattr(val_metrics, 'box') and val_metrics.box is not None:
                         box_metrics = val_metrics.box
@@ -474,11 +479,15 @@ class YOLOTrainingWorkerInstanceFocused(QThread):
         model.add_callback('on_val_end', callback.on_val_end)
         
         from training.raster_masks import RasterSegmentationTrainer, raster_training_options
+        from training.saved_models import configured_trainer
         training_params.update(raster_training_options())
         self.stage_update.emit(
             "Using exact instance masks with paired affine/flips and color augmentation; "
             "mosaic, mixup, copy-paste, cutmix and perspective disabled."
         )
+        trainer, note = configured_trainer(RasterSegmentationTrainer, self.config,
+                                           training_params['epochs'], training_params['patience'])
+        self.stage_update.emit(note)
 
         training_name = self.config.get('name', 'bee_segmentation_instance_focused')
         carbon_run = CarbonTrainingRun(
@@ -492,7 +501,7 @@ class YOLOTrainingWorkerInstanceFocused(QThread):
         try:
             # Train
             with assign_targets_on_cpu():
-                results = model.train(trainer=RasterSegmentationTrainer, **training_params)
+                results = model.train(trainer=trainer, **training_params)
 
             # Return best model path
             best_model_path = output_dir / training_name / 'weights' / 'best.pt'

@@ -1,6 +1,8 @@
 """Numerical safety and actual save/interrupt/resume tests for raster training."""
 
 from copy import deepcopy
+import csv
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -18,7 +20,10 @@ import yaml
 from ultralytics import YOLO
 from ultralytics.cfg import get_cfg
 from ultralytics.models.yolo.segment import SegmentationTrainer, SegmentationValidator
+from ultralytics.utils.torch_utils import EarlyStopping
 
+from training.box_only_frames import BOX_ONLY_SPLIT, box_instance, write_box_labels
+from training.epoch_metrics import BOX_ONLY_FOUND_KEY, BOX_ONLY_KEYS, BOX_ONLY_MISSED_KEY, PQ_KEY, epoch_report
 from training.precision import (
     CHECKPOINT_FORMAT, PrecisionSegmentationTrainer, PrecisionSegmentationValidator,
     atomic_write, check_checkpoint, cpu_snapshot, load_checked_checkpoint,
@@ -26,6 +31,10 @@ from training.precision import (
 from training.raster_masks import (
     MASK_FORMAT, RasterSegmentationTrainer, RasterSegmentationValidator,
     mask_record, raster_training_options, write_mask_labels,
+)
+from training.saved_models import (
+    COMPARISON_NAME, MAX_SNAPSHOTS, RECORD_NAME, ScoreStopping, checkpoint_space, read_saved_models,
+    snapshot_epochs,
 )
 from scripts.recover_segmentation_training import main as recover_main, recovery_options, sha256, verify_audit
 
@@ -52,7 +61,9 @@ class CheckpointPrecisionTests(unittest.TestCase):
         self.trainer.tloss = torch.ones(5)
         self.trainer.fitness = self.trainer.best_fitness = 0.7
         self.trainer.metrics = {'val/seg_loss': 1.0}
-        self.trainer.args = SimpleNamespace(epochs=2)
+        self.trainer.args = SimpleNamespace(epochs=2, patience=10)
+        self.trainer.epochs = 2
+        self.trainer.stop = False
         self.trainer.wdir = self.root / 'weights'
         self.trainer.last = self.trainer.wdir / 'last.pt'
         self.trainer.best = self.trainer.wdir / 'best.pt'
@@ -194,6 +205,191 @@ class CheckpointPrecisionTests(unittest.TestCase):
             postprocess.assert_not_called()
 
 
+class SavedModelTests(unittest.TestCase):
+    """best.pt follows mAP fitness, best_pq.pt follows PQ, early stopping waits for the chosen scores, and
+    weights-only snapshots land at the planned epochs. Ultralytics' epoch loop is reproduced from validation to
+    saving (8.4.16 BaseTrainer._do_train) with scripted scores; saving, validation bookkeeping and stopping are
+    the real code."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def trainer(self, epochs, patience=100, stop_on='both', snapshots=5):
+        model = torch.nn.Sequential(torch.nn.Conv2d(3, 2, 1), torch.nn.BatchNorm2d(2))
+        optimizer = torch.optim.AdamW(model.parameters())
+        model(torch.ones(2, 3, 4, 4)).sum().backward()
+        optimizer.step()  # optimizer state, as a full checkpoint carries
+        trainer = RasterSegmentationTrainer.__new__(RasterSegmentationTrainer)
+        trainer.stop_on, trainer.snapshot_count = stop_on, snapshots
+        trainer.model, trainer.optimizer = model, optimizer
+        trainer.ema = SimpleNamespace(ema=deepcopy(model), updates=1)
+        trainer.scaler = SimpleNamespace(state_dict=lambda: {'scale': 65536.0})
+        trainer.tloss = torch.ones(5)
+        trainer.loss_names = ('box_loss', 'seg_loss', 'cls_loss', 'dfl_loss', 'sem_loss')
+        trainer.args = SimpleNamespace(epochs=epochs, patience=patience, plots=False)
+        trainer.epochs, trainer.stop, trainer.save_period = epochs, False, -1
+        trainer.best_fitness = trainer.fitness = None
+        trainer.metrics, trainer.callbacks = {}, {}
+        trainer.save_dir = self.root
+        trainer.wdir = self.root / 'weights'
+        trainer.last, trainer.best = trainer.wdir / 'last.pt', trainer.wdir / 'best.pt'
+        trainer.read_results_csv = lambda: {}
+        trainer.validator = SimpleNamespace(panoptic=None)
+        with patch.object(SegmentationTrainer, '_setup_train', lambda self: setattr(
+                self, 'stopper', EarlyStopping(self.args.patience))):
+            trainer._setup_train()
+        return trainer
+
+    @staticmethod
+    def run_epochs(trainer, scores):
+        """scores: (fitness, PQ or None) per epoch. Returns the epoch (from 1) training stopped after."""
+        for epoch, (fitness, pq) in enumerate(scores):
+            trainer.epoch = epoch
+
+            def validate(self, fitness=fitness, pq=pq):  # BaseTrainer.validate with a scripted validator
+                metrics = {'metrics/mAP50-95(B)': fitness / 2, 'metrics/mAP50-95(M)': fitness / 2,
+                           'val/seg_loss': 1.0, **({PQ_KEY: pq} if pq is not None else {})}
+                if not self.best_fitness or self.best_fitness < fitness:
+                    self.best_fitness = fitness
+                return metrics, fitness
+
+            with patch.object(SegmentationTrainer, 'validate', validate):
+                trainer.metrics, trainer.fitness = trainer.validate()
+            trainer.stop |= trainer.stopper(epoch + 1, trainer.fitness) or epoch + 1 >= trainer.epochs
+            trainer.save_model()
+            if trainer.stop:
+                return epoch + 1
+        return len(scores)
+
+    @staticmethod
+    def epoch_of(path):
+        return load_checked_checkpoint(path)['epoch'] + 1
+
+    def test_best_pt_follows_map_fitness_and_best_pq_pt_follows_pq(self):
+        trainer = self.trainer(epochs=5)
+        self.run_epochs(trainer, [(0.5, 0.40), (0.7, 0.45), (0.6, 0.60), (0.65, 0.50), (0.6, 0.55)])
+        self.assertEqual(self.epoch_of(trainer.best), 2)
+        self.assertEqual(self.epoch_of(trainer.best_pq_path), 3)
+        self.assertEqual(self.epoch_of(trainer.last), 5)
+        best_pq = load_checked_checkpoint(trainer.best_pq_path, resume=True)  # a full checkpoint, as best.pt
+        self.assertEqual(best_pq['best_pq'], 0.6)
+        self.assertEqual(best_pq['train_metrics'][PQ_KEY], 0.6)
+        record = read_saved_models(trainer.wdir)
+        self.assertEqual(record['best.pt']['epoch'], 2)
+        self.assertEqual(record['best.pt']['scores']['fitness'], 0.7)
+        self.assertEqual(record['best.pt']['scores'][PQ_KEY], 0.45)
+        self.assertEqual(record['best_pq.pt']['epoch'], 3)
+        self.assertEqual(record['best_pq.pt']['scores']['fitness'], 0.6)
+        self.assertEqual(record['last.pt']['epoch'], 5)
+        # The window reads which epoch is which from each report
+        report = epoch_report(trainer)
+        self.assertEqual((report['best_fitness'], report['best_pq']), (0.7, 0.6))
+        self.assertEqual(report['checkpoint_bytes'], checkpoint_space(trainer.wdir)[0])
+
+    def test_an_equal_pq_replaces_best_pq_pt_as_ultralytics_does_for_fitness(self):
+        trainer = self.trainer(epochs=3)
+        self.run_epochs(trainer, [(0.5, 0.4), (0.5, 0.4), (0.4, 0.3)])
+        self.assertEqual(self.epoch_of(trainer.best), 2)
+        self.assertEqual(self.epoch_of(trainer.best_pq_path), 2)
+
+    def test_early_stopping_waits_until_neither_score_has_improved(self):
+        # Fitness peaks at epoch 2; PQ keeps rising to epoch 5. Patience 2.
+        scores = [(0.5, 0.1), (0.7, 0.2), (0.6, 0.3), (0.6, 0.4), (0.6, 0.5)] + [(0.6, 0.45)] * 15
+        for stop_on, stopped, best_pq_epoch in (('both', 7, 5), ('pq', 7, 5), ('map', 4, 4)):
+            with self.subTest(stop_on=stop_on):
+                trainer = self.trainer(epochs=20, patience=2, stop_on=stop_on)
+                trainer.wdir = trainer.save_dir = self.root / stop_on
+                trainer.last, trainer.best = trainer.wdir / 'last.pt', trainer.wdir / 'best.pt'
+                self.assertEqual(self.run_epochs(trainer, scores), stopped)
+                self.assertEqual(self.epoch_of(trainer.best), 2)
+                self.assertEqual(self.epoch_of(trainer.best_pq_path), best_pq_epoch)
+                self.assertEqual(trainer.stopper.waited, 2)
+
+    def test_without_pq_early_stopping_watches_fitness_as_ultralytics_does(self):
+        trainer = self.trainer(epochs=20, patience=2)
+        self.assertEqual(self.run_epochs(trainer, [(0.5, None), (0.7, None)] + [(0.6, None)] * 10), 4)
+        self.assertFalse(trainer.best_pq_path.exists())
+        stopper, original = ScoreStopping(2), EarlyStopping(2)
+        for epoch, fitness in enumerate([0.0, 0.0, 0.3, 0.2, 0.5, 0.1, 0.1, 0.1], start=1):
+            self.assertEqual(stopper(epoch, fitness), original(epoch, fitness))
+            self.assertEqual(stopper.possible_stop, original.possible_stop)
+
+    def test_the_snapshot_plan(self):
+        self.assertEqual(snapshot_epochs(50, 5), [10, 20, 30, 40, 50])
+        self.assertEqual(snapshot_epochs(100, 3), [33, 67, 100])
+        self.assertEqual(snapshot_epochs(3, 5), [1, 2, 3])
+        self.assertEqual(snapshot_epochs(10, 1), [10])
+        self.assertEqual(snapshot_epochs(10, 0), [])
+        self.assertEqual(len(snapshot_epochs(1000, 50)), MAX_SNAPSHOTS)
+        with self.assertRaises(ValueError):
+            partial(RasterSegmentationTrainer, snapshots=MAX_SNAPSHOTS + 1)()
+        with self.assertRaises(ValueError):
+            partial(RasterSegmentationTrainer, stop_on='loss')()
+
+    def test_snapshots_are_weights_only_at_the_planned_epochs_and_load(self):
+        trainer = self.trainer(epochs=10, snapshots=5)
+        self.run_epochs(trainer, [(0.1 * epoch, 0.05 * epoch) for epoch in range(1, 11)])
+        names = sorted(path.name for path in trainer.wdir.glob('snapshot_*.pt'))
+        self.assertEqual(names, [f'snapshot_epoch{epoch:03d}.pt' for epoch in (2, 4, 6, 8, 10)])
+        last = load_checked_checkpoint(trainer.last, resume=True)
+        for name in names:
+            path = trainer.wdir / name
+            snapshot = load_checked_checkpoint(path)  # loads as weights
+            self.assertIsNone(snapshot['optimizer'])
+            self.assertEqual(snapshot['epoch'] + 1, int(name[14:17]))
+            self.assertLess(path.stat().st_size, trainer.last.stat().st_size)
+            with self.assertRaisesRegex(ValueError, 'no resumable optimizer'):
+                load_checked_checkpoint(path, resume=True)
+        final = load_checked_checkpoint(trainer.wdir / 'snapshot_epoch010.pt')
+        for key, value in last['ema'].state_dict().items():
+            torch.testing.assert_close(final['ema'].state_dict()[key], value, rtol=0, atol=0)
+        record = read_saved_models(trainer.wdir)
+        self.assertEqual({name: record[name]['epoch'] for name in names}, {n: int(n[14:17]) for n in names})
+        self.assertTrue(all(record[name]['weights_only'] for name in names))
+        self.assertEqual(record['snapshot_epoch004.pt']['scores'][PQ_KEY], 0.2)
+        self.assertEqual((trainer.checkpoint_bytes, trainer.snapshot_count_saved), checkpoint_space(trainer.wdir))
+        self.assertEqual(trainer.snapshot_count_saved, 5)
+
+    def test_a_run_that_stops_early_keeps_its_last_epoch_as_a_snapshot(self):
+        trainer = self.trainer(epochs=10, patience=3, stop_on='map')
+        self.assertEqual(self.run_epochs(trainer, [(0.1, 0.1), (0.2, 0.1), (0.3, 0.1), (0.4, 0.1)]
+                                         + [(0.3, 0.1)] * 6), 7)
+        self.assertEqual(sorted(path.name for path in trainer.wdir.glob('snapshot_*.pt')),
+                         ['snapshot_epoch002.pt', 'snapshot_epoch004.pt', 'snapshot_epoch006.pt',
+                          'snapshot_epoch007.pt'])
+
+    def test_no_more_snapshots_are_kept_than_asked_for(self):
+        trainer = self.trainer(epochs=10, snapshots=2)  # planned: epochs 5 and 10
+        trainer.wdir.mkdir(parents=True)
+        for stray in ('snapshot_epoch001.pt', 'snapshot_epoch003.pt'):  # e.g. from before a resume
+            (trainer.wdir / stray).write_bytes(b'x')
+        self.run_epochs(trainer, [(0.1, 0.1)] * 5)
+        self.assertEqual(sorted(p.name for p in trainer.wdir.glob('snapshot_*.pt')),
+                         ['snapshot_epoch003.pt', 'snapshot_epoch005.pt'])
+        trainer.stop = False
+        self.run_epochs(trainer, [(0.1, 0.1)] * 10)
+        self.assertEqual(sorted(p.name for p in trainer.wdir.glob('snapshot_*.pt')),
+                         ['snapshot_epoch005.pt', 'snapshot_epoch010.pt'])
+        self.assertNotIn('snapshot_epoch003.pt', read_saved_models(trainer.wdir))
+
+    def test_the_comparison_is_written_at_the_end(self):
+        trainer = self.trainer(epochs=5, snapshots=2)
+        self.run_epochs(trainer, [(0.5, 0.40), (0.7, 0.45), (0.6, 0.60), (0.65, 0.50), (0.6, 0.55)])
+        trainer.validator = Mock(return_value={'metrics/mAP50-95(M)': 0.35, 'fitness': 0.7})
+        trainer.final_eval()
+        trainer.validator.assert_called_once_with(model=str(trainer.best))
+        with (self.root / COMPARISON_NAME).open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([(row['File'], row['Epoch']) for row in rows], [
+            ('best.pt', '2'), ('best_pq.pt', '3'), ('snapshot_epoch003.pt', '3'), ('snapshot_epoch005.pt', '5'),
+            ('last.pt', '5')])
+        self.assertEqual((rows[0]['Fitness'], rows[0]['PQ']), ('0.7', '0.45'))
+        self.assertEqual((rows[1]['Fitness'], rows[1]['PQ']), ('0.6', '0.6'))
+        self.assertTrue((trainer.wdir / RECORD_NAME).exists())
+
+
 class RecoveryCommandTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -309,8 +505,17 @@ class InterruptedRasterTrainingTests(unittest.TestCase):
                     mask[55:60, 55:60] = 1
                     cv2.imwrite(str(root / 'images' / split / f'{index}.png'), image)
                     write_mask_labels(root / 'labels' / split / f'{index}.json', mask.shape, [mask_record(mask)])
+            # Two validation frames with boxes only (three bees), counted each epoch
+            (root / 'images' / BOX_ONLY_SPLIT).mkdir(parents=True)
+            (root / 'labels' / BOX_ONLY_SPLIT).mkdir(parents=True)
+            for index, boxes in enumerate(([[10, 10, 40, 40]], [[5, 5, 20, 20], [30, 30, 20, 20]])):
+                cv2.imwrite(str(root / 'images' / BOX_ONLY_SPLIT / f'boxes{index}.png'),
+                            np.full((64, 64, 3), 120, np.uint8))
+                write_box_labels(root / 'labels' / BOX_ONLY_SPLIT / f'boxes{index}.json', (64, 64),
+                                 [box_instance(box, 0, 64, 64) for box in boxes])
             data = root / 'dataset.yaml'
             data.write_text(yaml.safe_dump({'path': str(root), 'train': 'images/train', 'val': 'images/val',
+                                            BOX_ONLY_SPLIT: f'images/{BOX_ONLY_SPLIT}',
                                             'names': {0: 'bee'}, 'nc': 1, 'mask_format': MASK_FORMAT}))
 
             class Interrupted(Exception):
@@ -339,6 +544,7 @@ class InterruptedRasterTrainingTests(unittest.TestCase):
 
                 def check_restored(trainer):
                     self.assertEqual(trainer.start_epoch, 1)
+                    self.assertEqual(trainer.best_pq, first['best_pq'])
                     restored = trainer.optimizer.state_dict()['state']
                     for key, state in saved_values.items():
                         for name, value in state.items():
@@ -360,6 +566,36 @@ class InterruptedRasterTrainingTests(unittest.TestCase):
                                        imgsz=64, batch=2, half=True, overlap_mask=False, plots=False,
                                        project=str(root / 'runs'), name='validation')
                 self.assertTrue(np.isfinite(metrics.seg.map))
+
+                # Both bests, the snapshots (default plan for 2 epochs: 1 and 2) and their record
+                weights = resumed.trainer.wdir
+                self.assertIsNotNone(first['best_pq'])
+                self.assertTrue((weights / 'best_pq.pt').exists())
+                record = read_saved_models(weights)
+                self.assertEqual({name: entry['epoch'] for name, entry in record.items()
+                                  if name.startswith('snapshot')},
+                                 {'snapshot_epoch001.pt': 1, 'snapshot_epoch002.pt': 2})
+                self.assertTrue((weights.parent / COMPARISON_NAME).exists())
+                header = (weights.parent / 'results.csv').read_text().splitlines()[0].split(',')
+                for name in ('metrics/PQ(M)', 'metrics/SQ(M)', 'metrics/RQ(M)', 'metrics/found_conf0.5(M)',
+                             'metrics/false_conf0.5(M)', 'metrics/missed_conf0.5(M)', *BOX_ONLY_KEYS):
+                    self.assertIn(name, header)
+                with (weights.parent / 'results.csv').open() as stream:
+                    epochs = list(csv.DictReader(stream))
+                self.assertEqual(len(epochs), 2)
+                for row in epochs:  # every bee on the box-only frames is found or missed, each epoch
+                    self.assertEqual(float(row[BOX_ONLY_FOUND_KEY]) + float(row[BOX_ONLY_MISSED_KEY]), 3)
+                self.assertIn(BOX_ONLY_FOUND_KEY, record['best.pt']['scores'])
+                snapshot = weights / 'snapshot_epoch001.pt'
+                self.assertIsNone(torch.load(snapshot, map_location='cpu', weights_only=False)['optimizer'])
+                predicted = YOLO(str(snapshot)).predict(
+                    str(root / 'images' / 'val' / '0.png'), conf=0.5, iou=0.5, retina_masks=True, imgsz=64,
+                    device='cpu', verbose=False)
+                self.assertEqual(len(predicted), 1)
+                scored = YOLO(str(snapshot)).val(
+                    validator=RasterSegmentationValidator, data=str(data), device='cpu', imgsz=64, batch=2,
+                    overlap_mask=False, plots=False, project=str(root / 'runs'), name='snapshot')
+                self.assertTrue(np.isfinite(scored.seg.map))
 
 
 if __name__ == '__main__':

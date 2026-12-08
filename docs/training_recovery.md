@@ -28,6 +28,13 @@ an already quantized or invalid checkpoint back to FP32 does not repair it.
 - `best.pt` and `last.pt` retain their optimizer/epoch state at normal completion;
   final evaluation does not strip or halve them. They still load in standard
   YOLO inference. They are larger than the old compressed/stripped files.
+  `best_pq.pt` (the epoch with the highest panoptic quality) is the same kind of
+  full checkpoint. Snapshots (`snapshot_epochNNN.pt`, see `training/saved_models.py`)
+  are FP32 weights without optimizer state: they load for inference, scoring or
+  **Start From**, and resuming from one is refused. A resumed run restores the best
+  PQ from `last.pt`; its early stopping starts counting afresh, as Ultralytics' does.
+  The recovery command below still writes a full `epochN.pt` every 10 epochs
+  (`save_period`) as well as the snapshots.
 - Resuming low-precision optimizer state is rejected with instructions to start
   a new weights-only run. Nonfinite model state is rejected even for weights-only
   training. Use only trusted checkpoints: model files use Python pickle.

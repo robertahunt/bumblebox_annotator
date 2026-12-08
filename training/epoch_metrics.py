@@ -1,7 +1,11 @@
 """What a YOLO training run reports to the training window after each epoch.
 
 Values keep Ultralytics' own names, the column names of the run's results.csv, so a number in the window can
-be found in that file. One value is added for boxes and masks: recall at confidence 0.5.
+be found in that file. Added for boxes and masks: recall at confidence 0.5. Added for masks, by the raster
+validator and also written to results.csv: panoptic quality at the app's settings (training/panoptic_quality.py)
+with the objects found, false and missed there, and the same counts on the validation frames that have boxes
+only (training/box_only_frames.py). And the bookkeeping of the two saved bests, early stopping and
+the space the run's checkpoints take (training/saved_models.py).
 """
 import math
 
@@ -9,6 +13,22 @@ import numpy as np
 
 # Run on Current Frame keeps detections at this confidence or higher.
 APP_CONFIDENCE = 0.5
+
+# Panoptic quality at the app's settings, full-size masks, mean over 2021 colonies (training/panoptic_quality.py)
+PQ_KEY, SQ_KEY, RQ_KEY = 'metrics/PQ(M)', 'metrics/SQ(M)', 'metrics/RQ(M)'
+# Objects at the app's settings: matched to an annotated object, matching none, annotated but not matched
+FOUND_KEY = f'metrics/found_conf{APP_CONFIDENCE}(M)'
+FALSE_KEY = f'metrics/false_conf{APP_CONFIDENCE}(M)'
+MISSED_KEY = f'metrics/missed_conf{APP_CONFIDENCE}(M)'
+PANOPTIC_KEYS = (PQ_KEY, SQ_KEY, RQ_KEY, FOUND_KEY, FALSE_KEY, MISSED_KEY)
+# Objects at the app's settings on the validation frames that have boxes only (training/box_only_frames.py),
+# matched by box overlap: those frames cannot be scored for masks, but they can be counted.
+BOX_ONLY_FOUND_KEY = f'metrics/box_only_found_conf{APP_CONFIDENCE}(B)'
+BOX_ONLY_FALSE_KEY = f'metrics/box_only_false_conf{APP_CONFIDENCE}(B)'
+BOX_ONLY_MISSED_KEY = f'metrics/box_only_missed_conf{APP_CONFIDENCE}(B)'
+BOX_ONLY_KEYS = (BOX_ONLY_FOUND_KEY, BOX_ONLY_FALSE_KEY, BOX_ONLY_MISSED_KEY)
+# Names this project adds to Ultralytics' own
+ADDED_KEYS = PANOPTIC_KEYS + BOX_ONLY_KEYS
 
 
 def recall_at_confidence_key(kind):
@@ -36,7 +56,9 @@ def epoch_report(trainer):
 
     'fitness' is what Ultralytics ranks epochs by (box plus mask mAP50-95 for segmentation; the raster trainer
     scores masks at each frame's own size); the epoch where it equals 'best_fitness' is the one saved as best.pt.
-    'patience' is the early-stopping limit in epochs.
+    Likewise the epoch whose PQ equals 'best_pq' is saved as best_pq.pt. 'patience' is the early-stopping limit in
+    epochs and 'waited' how many epochs the score(s) early stopping watches have gone without improving.
+    'checkpoint_bytes' is the space the run's weights folder takes after this epoch's saves.
     """
     report = {}
     tloss = getattr(trainer, 'tloss', None)
@@ -50,7 +72,12 @@ def epoch_report(trainer):
             report[recall_at_confidence_key(kind)] = value
     report['fitness'] = getattr(trainer, 'fitness', None)
     report['best_fitness'] = getattr(trainer, 'best_fitness', None)
-    report['patience'] = getattr(getattr(trainer, 'stopper', None), 'patience', None)
+    stopper = getattr(trainer, 'stopper', None)
+    report['patience'] = getattr(stopper, 'patience', None)
+    report['waited'] = getattr(stopper, 'waited', None)
+    report['best_pq'] = getattr(trainer, 'best_pq', None)
+    report['checkpoint_bytes'] = getattr(trainer, 'checkpoint_bytes', None)
+    report['snapshot_count'] = getattr(trainer, 'snapshot_count_saved', None)
     return _numbers(report)
 
 
@@ -111,6 +138,9 @@ FINAL_NAMES = {
     'metrics/precision(M)': 'Mask precision',
     'metrics/recall(M)': 'Mask recall',
     recall_at_confidence_key('M'): f'Mask recall at confidence {APP_CONFIDENCE}',
+    # The counts found, false and missed are in the saved-model comparison the training log ends with.
+    PQ_KEY: f'Mask PQ at confidence {APP_CONFIDENCE}', SQ_KEY: f'Mask SQ at confidence {APP_CONFIDENCE}',
+    RQ_KEY: f'Mask RQ at confidence {APP_CONFIDENCE}',
 }
 
 

@@ -277,7 +277,9 @@ class VisibleNestTests(unittest.TestCase):
                     patch(f'{module}.YOLO') as yolo:
                 worker_class(self.root, {})._train_model(self.root / 'dataset.yaml')
                 options = yolo.return_value.train.call_args.kwargs
-                self.assertIs(options['trainer'], RasterSegmentationTrainer)
+                # The raster trainer, with the run's early stopping and snapshot settings (defaults here)
+                self.assertIs(options['trainer'].func, RasterSegmentationTrainer)
+                self.assertEqual(options['trainer'].keywords, {'stop_on': 'both', 'snapshots': 5})
                 self.assertTrue(options['augment'])
                 for key, value in raster_training_options().items():
                     self.assertEqual(options[key], value)

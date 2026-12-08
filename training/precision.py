@@ -2,6 +2,10 @@
 
 Training still uses AMP. Validation and saved models use FP32, and optimizer
 state is never compressed to FP16. No installed Ultralytics files are patched.
+
+Besides last.pt and best.pt the trainer keeps best_pq.pt (highest panoptic quality, when the validator scores
+it) and a few weights-only snapshots, records them in saved_models.json, and stops early only once the scores
+it watches have all stalled (training/saved_models.py).
 """
 
 from copy import copy, deepcopy
@@ -17,6 +21,12 @@ import ultralytics
 from ultralytics.models.yolo.segment import SegmentationTrainer, SegmentationValidator
 from ultralytics.utils import GIT, LOGGER
 from ultralytics.utils.torch_utils import unwrap_model
+
+from training.epoch_metrics import PQ_KEY
+from training.saved_models import (
+    BEST_PQ_NAME, DEFAULT_SNAPSHOTS, MAX_SNAPSHOTS, STOP_ON_BOTH, STOP_ON_LABELS, SavedModels, ScoreStopping,
+    checkpoint_space, read_saved_models, snapshot_epoch, snapshot_epochs, snapshot_name, write_comparison,
+)
 
 
 CHECKPOINT_FORMAT = 'bumblebox-fp32-v1'
@@ -142,6 +152,54 @@ class PrecisionSegmentationValidator(SegmentationValidator):
 
 
 class PrecisionSegmentationTrainer(SegmentationTrainer):
+    """stop_on: which scores early stopping waits for ('both', 'map' or 'pq'; see ScoreStopping).
+    snapshots: how many weights-only snapshots to keep across the run (0 to MAX_SNAPSHOTS).
+
+    Ultralytics accepts no options of its own here, so pass these with functools.partial:
+    model.train(trainer=partial(RasterSegmentationTrainer, stop_on='both', snapshots=5), ...).
+    """
+
+    stop_on = STOP_ON_BOTH
+    snapshot_count = DEFAULT_SNAPSHOTS
+    best_pq = None  # highest PQ so far; the epoch whose PQ equals it is saved as best_pq.pt
+    panoptic_groups = None  # this epoch's PQ per colony, from the validator
+    checkpoint_bytes = None  # space the weights folder takes after the latest save
+    snapshot_count_saved = None  # snapshot files in the weights folder after the latest save
+
+    def __init__(self, *args, stop_on=STOP_ON_BOTH, snapshots=DEFAULT_SNAPSHOTS, **kwargs):
+        if stop_on not in STOP_ON_LABELS:
+            raise ValueError(f'Early stopping watches {", ".join(STOP_ON_LABELS)}, not {stop_on!r}')
+        if not 0 <= int(snapshots) <= MAX_SNAPSHOTS:
+            raise ValueError(f'Keep between 0 and {MAX_SNAPSHOTS} snapshots, not {snapshots}')
+        super().__init__(*args, **kwargs)
+        self.stop_on = stop_on
+        self.snapshot_count = int(snapshots)
+
+    @property
+    def best_pq_path(self):
+        return self.wdir / BEST_PQ_NAME
+
+    def epoch_pq(self):
+        """This epoch's PQ, or None when the validator does not score it."""
+        value = (self.metrics or {}).get(PQ_KEY)
+        return None if value is None else float(value)
+
+    def _setup_train(self):
+        super()._setup_train()
+        # Replaces Ultralytics' EarlyStopping, made in the same place; on resume it starts afresh as that one does.
+        self.stopper = ScoreStopping(self.args.patience, self.stop_on, pq=self.epoch_pq)
+
+    def validate(self):
+        metrics, fitness = super().validate()
+        if metrics is not None:
+            pq = metrics.get(PQ_KEY)
+            # As Ultralytics keeps best_fitness: a new best only when higher; an equal PQ still re-saves.
+            if pq is not None and (self.best_pq is None or pq > self.best_pq):
+                self.best_pq = float(pq)
+            panoptic = getattr(self.validator, 'panoptic', None)
+            self.panoptic_groups = dict(panoptic.groups) if panoptic is not None else {}
+        return metrics, fitness
+
     def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode='train'):
         return super().get_dataloader(dataset_path, 1 if mode == 'val' else batch_size, rank, mode)
 
@@ -165,6 +223,7 @@ class PrecisionSegmentationTrainer(SegmentationTrainer):
     def _load_checkpoint_state(self, checkpoint):
         check_checkpoint(checkpoint, resume=True)
         super()._load_checkpoint_state(checkpoint)
+        self.best_pq = checkpoint.get('best_pq')
 
     def run_callbacks(self, event):
         if event == 'on_train_batch_end':
@@ -209,16 +268,67 @@ class PrecisionSegmentationTrainer(SegmentationTrainer):
             'license': 'AGPL-3.0 (https://ultralytics.com/license)',
             'docs': 'https://docs.ultralytics.com',
             'bumblebox_checkpoint_format': CHECKPOINT_FORMAT,
+            'best_pq': self.best_pq,
         }
         check_checkpoint(checkpoint, resume=True)
         buffer = io.BytesIO()
         torch.save(checkpoint, buffer)
         data = buffer.getbuffer()
+        epoch = self.epoch + 1  # counted from 1, as in results.csv and the training window
+        saved = ['last.pt']
         atomic_write(self.last, data)
         if self.best_fitness == self.fitness:
             atomic_write(self.best, data)
+            saved.append(self.best.name)
+        pq = self.epoch_pq()
+        if pq is not None and pq == self.best_pq:
+            atomic_write(self.best_pq_path, data)
+            saved.append(self.best_pq_path.name)
         if self.save_period > 0 and self.epoch % self.save_period == 0:
             atomic_write(self.wdir / f'epoch{self.epoch}.pt', data)
+        planned = snapshot_epochs(self.epochs, self.snapshot_count)
+        if self.snapshot_count and (epoch in planned or self.stop or epoch >= self.epochs):
+            # Weights only: about a third of the size, and plainly not something to resume from.
+            weights = {**checkpoint, 'optimizer': None, 'scaler': None, 'bumblebox_weights_only': True}
+            check_checkpoint(weights)
+            buffer = io.BytesIO()
+            torch.save(weights, buffer)
+            atomic_write(self.wdir / snapshot_name(epoch), buffer.getbuffer())
+            saved.append(snapshot_name(epoch))
+        self._record_saved(saved, epoch, planned)
+
+    def _record_saved(self, saved, epoch, planned):
+        """Note the files this epoch wrote in saved_models.json, keep at most snapshot_count snapshots, and
+        measure the weights folder."""
+        record = SavedModels(self.wdir, self.stop_on, self.args.patience, planned)
+        removed = self._prune_snapshots(planned)
+        for name in removed:
+            record.forget(name)
+        scores = {**self.metrics, 'fitness': self.fitness}
+        for name in saved:
+            if name in removed:
+                continue
+            record.record(name, epoch, scores, (self.wdir / name).stat().st_size,
+                          weights_only=snapshot_epoch(name) is not None, colonies=self.panoptic_groups)
+        record.write(atomic_write)
+        self.checkpoint_bytes, self.snapshot_count_saved = checkpoint_space(self.wdir)
+
+    def _prune_snapshots(self, planned):
+        """A resumed run whose epochs changed can leave snapshots outside the plan. Remove snapshots, those outside
+        the plan first and each group earliest first, until no more than snapshot_count remain. Returns their
+        names."""
+        snapshots = sorted((snapshot_epoch(path), path) for path in self.wdir.glob('snapshot_epoch*.pt')
+                           if snapshot_epoch(path) is not None)
+        excess = len(snapshots) - self.snapshot_count
+        if excess <= 0:
+            return []
+        unplanned = [item for item in snapshots if item[0] not in planned]
+        order = unplanned + [item for item in snapshots if item not in unplanned]
+        removed = []
+        for _, path in order[:excess]:
+            path.unlink(missing_ok=True)
+            removed.append(path.name)
+        return removed
 
     def final_eval(self):
         # Upstream strip_optimizer() halves models and destroys resume state.
@@ -231,3 +341,6 @@ class PrecisionSegmentationTrainer(SegmentationTrainer):
             self.metrics = self.validator(model=str(self.best))
             self.metrics.pop('fitness', None)
             self.run_callbacks('on_fit_epoch_end')
+        path = write_comparison(self.save_dir, read_saved_models(self.wdir), atomic_write)
+        if path is not None:
+            LOGGER.info(f'Saved models and their validation scores: {path}')

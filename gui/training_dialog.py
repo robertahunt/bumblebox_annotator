@@ -5,8 +5,13 @@ Training progress dialog for YOLO model training
 from pathlib import Path
 
 from core.categories import BROOD_CATEGORIES, BROOD_MODEL_LABEL
-from training.epoch_metrics import APP_CONFIDENCE, recall_at_confidence_key
+from training.epoch_metrics import (ADDED_KEYS, APP_CONFIDENCE, BOX_ONLY_FALSE_KEY, BOX_ONLY_FOUND_KEY, BOX_ONLY_KEYS,
+                                    BOX_ONLY_MISSED_KEY, FALSE_KEY, FOUND_KEY, MISSED_KEY, PQ_KEY, RQ_KEY, SQ_KEY,
+                                    recall_at_confidence_key)
 from training.image_size import FULL_RESOLUTION, FULL_RESOLUTION_LABEL
+from training.saved_models import (BEST_PQ_NAME, COMPARISON_NAME, DEFAULT_SNAPSHOTS, MAX_SNAPSHOTS, STOP_ON_BOTH,
+                                   STOP_ON_LABELS, STOP_ON_MAP, STOP_ON_PQ, comparison_text, megabytes,
+                                   read_saved_models)
 from collections import namedtuple
 
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
@@ -23,6 +28,13 @@ from matplotlib.figure import Figure
 
 
 TRAINING, VALIDATION = 'Training', 'Validation'
+# Sizes of yolov8s-seg checkpoints in FP32, for the space estimate: with AdamW's optimizer state, and weights only.
+FULL_CHECKPOINT_BYTES, WEIGHTS_ONLY_BYTES = 146e6, 48e6
+STOP_ON_CHOICES = (
+    (STOP_ON_BOTH, 'When neither mAP nor PQ improves'),
+    (STOP_ON_MAP, 'When mAP fitness stops improving'),
+    (STOP_ON_PQ, 'When PQ stops improving'),
+)
 AT_APP_CONFIDENCE = f'at conf {APP_CONFIDENCE}'
 # A panel's lines take these colours in order (checked for colour-blind separation on white).
 LINE_COLOURS = ('#2a78d6', '#eb6834', '#1baf7a')
@@ -60,6 +72,20 @@ PANELS = (
     *_score_panels('B', 'Box'),
     # Masks are scored at each frame's own size (training/full_resolution_masks.py), not on Ultralytics' grid
     *_score_panels('M', 'Mask', ', full-size masks'),
+    # What Run on Current Frame keeps, matched one-to-one at IoU 0.5, mean over colonies (training/panoptic_quality.py)
+    Panel(f'Panoptic quality (validation, full-size masks, {AT_APP_CONFIDENCE})', 'Quality', (
+        Line(PQ_KEY, 'PQ', 'PQ (picks best_pq.pt)'),
+        Line(SQ_KEY, 'SQ', 'SQ, outlines of found objects'),
+        Line(RQ_KEY, 'RQ', 'RQ, finding objects')), 'PQ'),
+    Panel(f'Objects {AT_APP_CONFIDENCE} (validation)', 'Objects', (
+        Line(FOUND_KEY, 'Found', f'Found {AT_APP_CONFIDENCE}'),
+        Line(FALSE_KEY, 'False', f'False {AT_APP_CONFIDENCE}'),
+        Line(MISSED_KEY, 'Missed', f'Missed {AT_APP_CONFIDENCE}')), 'PQ'),
+    # The validation frames that have boxes only, counted by box overlap (training/box_only_frames.py)
+    Panel(f'Objects {AT_APP_CONFIDENCE} on box-only frames (validation)', 'Objects', (
+        Line(BOX_ONLY_FOUND_KEY, 'Found', f'Found {AT_APP_CONFIDENCE}, box-only frames'),
+        Line(BOX_ONLY_FALSE_KEY, 'False', f'False {AT_APP_CONFIDENCE}, box-only frames'),
+        Line(BOX_ONLY_MISSED_KEY, 'Missed', f'Missed {AT_APP_CONFIDENCE}, box-only frames')), 'Boxes only'),
     # Names the other trainings send
     Panel('Loss', 'Loss', (Line('train_loss', TRAINING, 'Loss, training'),
                            Line('val_loss', VALIDATION, 'Loss, validation')), None),
@@ -71,9 +97,12 @@ PANELS = (
                                         Line('Box_IoU@0.5:0.95', 'Box IoU@0.5:0.95', 'Box IoU@0.5:0.95')), None),
 )
 LOSS_WORDS = {'train/box_loss': 'box', 'train/seg_loss': 'mask', 'train/cls_loss': 'class', 'train/dfl_loss': 'DFL'}
-FITNESS_ROW = 'Fitness (picks the saved model)'
+FITNESS_ROW = 'Fitness (picks best.pt)'
 # Reported but not for the table: the saved-model bookkeeping, learning rates, and a loss these runs do not use
-NOT_LISTED = ('best_fitness', 'patience', 'train/sem_loss', 'val/sem_loss')
+NOT_LISTED = ('best_fitness', 'patience', 'waited', 'best_pq', 'checkpoint_bytes', 'snapshot_count',
+              'train/sem_loss', 'val/sem_loss')
+COUNT_KEYS = (FOUND_KEY, FALSE_KEY, MISSED_KEY, *BOX_ONLY_KEYS)
+BEST_COLUMN, BEST_PQ_COLUMN = 3, 4
 ROW_TIPS = {
     'loss': 'Lower is better. Validation loss rising while training loss falls means the model is fitting the '
             'training frames at the expense of new ones. A validation class loss far above the training one means '
@@ -85,11 +114,21 @@ ROW_TIPS = {
                   'percent from what the app finds on the same frames.',
     'fitness': 'Ultralytics ranks epochs by this: box mAP50-95, plus mask mAP50-95 for mask models. The epoch with '
                'the highest value is saved as best.pt.',
+    'pq': f'Panoptic quality of what Run on Current Frame keeps (confidence {APP_CONFIDENCE}, NMS IoU 0.5), masks '
+          'at full size, each prediction matched to at most one annotated object at IoU above 0.5. '
+          'SQ: mean IoU of the matched pairs, how well found objects are outlined. RQ: found / (found + half the '
+          'false + half the missed), how well objects are found. PQ = SQ x RQ. Each is the mean over 2021 '
+          'colonies (other videos count as their own group). The epoch with the highest PQ is saved as best_pq.pt.',
+    'objects': f'Objects at confidence {APP_CONFIDENCE} on all validation frames: found (matched to an annotated '
+               'object at mask IoU above 0.5), false (matched to none) and missed (annotated, not found).',
+    'box_only': f'Objects at confidence {APP_CONFIDENCE} on the validation frames that have boxes only (no masks), '
+                'which mask scores cannot use: found (box overlapping an annotated box at IoU 0.5 or more, most '
+                'confident first), false and missed. They do not choose best.pt or best_pq.pt.',
 }
 
 
 def _lower_is_better(key):
-    return 'loss' in key
+    return 'loss' in key or key in (FALSE_KEY, MISSED_KEY, BOX_ONLY_FALSE_KEY, BOX_ONLY_MISSED_KEY)
 
 
 def _settling_epochs(count):
@@ -99,6 +138,39 @@ def _settling_epochs(count):
 
 def _has_best(key):
     return 'lr' not in key.split('/')[0] and 'learning_rate' not in key
+
+
+def choose_model_to_load(parent, title, message, model_path):
+    """Ask whether to load the model training saved. best.pt stays the default; when the run also kept
+    best_pq.pt from a different epoch, it is offered as a second button. Returns the path to load, or None."""
+    weights = Path(model_path).parent
+    models = read_saved_models(weights)
+    best, best_pq = models.get('best.pt'), models.get(BEST_PQ_NAME)
+    if not (best and best_pq and (weights / BEST_PQ_NAME).exists() and best_pq.get('epoch') != best.get('epoch')):
+        reply = QMessageBox.question(parent, title, message,
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.Yes)
+        return model_path if reply == QMessageBox.StandardButton.Yes else None
+
+    def scores(entry):
+        values = entry.get('scores', {})
+        return ', '.join(f'{label} {values[key]:.4f}' for label, key in (('mAP fitness', 'fitness'), ('PQ', PQ_KEY))
+                         if values.get(key) is not None)
+
+    details = (f"\n\nThis run kept two best models:\n"
+               f"  best.pt: epoch {best['epoch']}, highest mAP fitness ({scores(best)})\n"
+               f"  {BEST_PQ_NAME}: epoch {best_pq['epoch']}, highest PQ at confidence {APP_CONFIDENCE} "
+               f"({scores(best_pq)})")
+    box = QMessageBox(QMessageBox.Icon.Question, title, message + details, parent=parent)
+    load_best = box.addButton(f"Load best.pt (epoch {best['epoch']})", QMessageBox.ButtonRole.AcceptRole)
+    load_pq = box.addButton(f"Load {BEST_PQ_NAME} (epoch {best_pq['epoch']})", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton("Don't Load", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(load_best)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is load_best:
+        return model_path
+    return str(weights / BEST_PQ_NAME) if clicked is load_pq else None
 
 
 class TrainingProgressDialog(QDialog):
@@ -118,6 +190,9 @@ class TrainingProgressDialog(QDialog):
         self.latest_epoch = None
         self.saved_epoch = None  # the epoch saved as best.pt
         self.saved_values = {}
+        self.pq_epoch = None  # the epoch saved as best_pq.pt
+        self.pq_values = {}
+        self.stop_on = STOP_ON_BOTH  # which scores early stopping waits for (set_worker reads the run's choice)
 
         # Track completion status
         self.training_completed = False
@@ -145,6 +220,14 @@ class TrainingProgressDialog(QDialog):
         self.progress_bar.setRange(0, 100)
         layout.addWidget(self.progress_bar)
 
+        # Checkpoints live in the project (often in Dropbox), so their space is shown as it grows.
+        self.space_label = QLabel()
+        self.space_label.setToolTip(
+            'last.pt keeps the optimizer state so training can resume; best.pt and best_pq.pt are the epochs with '
+            'the highest mAP fitness and PQ; snapshots are weights only, a few epochs spread across the run.')
+        self.space_label.hide()
+        layout.addWidget(self.space_label)
+
         # Training curves, then the numbers and the log; the dividers can be dragged.
         self.figure = Figure(figsize=(12, 5))
         self.canvas = FigureCanvas(self.figure)
@@ -152,10 +235,14 @@ class TrainingProgressDialog(QDialog):
 
         numbers_group = QGroupBox("Numbers")
         numbers_layout = QVBoxLayout(numbers_group)
-        self.metrics_table = QTableWidget(0, 4)
-        self.metrics_table.setHorizontalHeaderLabels(['', 'This epoch', 'Best so far', 'Saved model'])
-        self.metrics_table.horizontalHeaderItem(3).setToolTip(
-            'The epoch saved as best.pt: the highest fitness so far. This is the model training keeps.')
+        self.metrics_table = QTableWidget(0, 5)
+        self.metrics_table.setHorizontalHeaderLabels(['', 'This epoch', 'Best so far', 'best.pt', BEST_PQ_NAME])
+        self.metrics_table.horizontalHeaderItem(BEST_COLUMN).setToolTip(
+            'The epoch saved as best.pt: the highest fitness (box + mask mAP50-95) so far. '
+            'The app offers to load this one after training.')
+        self.metrics_table.horizontalHeaderItem(BEST_PQ_COLUMN).setToolTip(
+            f'The epoch saved as {BEST_PQ_NAME}: the highest panoptic quality at confidence {APP_CONFIDENCE} so far.')
+        self.metrics_table.setColumnHidden(BEST_PQ_COLUMN, True)
         self.metrics_table.verticalHeader().setVisible(False)
         self.metrics_table.verticalHeader().setDefaultSectionSize(self.fontMetrics().height() + 6)
         self.metrics_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -163,7 +250,7 @@ class TrainingProgressDialog(QDialog):
         self.metrics_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         header = self.metrics_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column in (1, 2, 3):
+        for column in (1, 2, BEST_COLUMN, BEST_PQ_COLUMN):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         numbers_layout.addWidget(self.metrics_table)
 
@@ -206,6 +293,7 @@ class TrainingProgressDialog(QDialog):
     def set_worker(self, worker):
         """Set the training worker and connect signals"""
         self.training_worker = worker
+        self.stop_on = (getattr(worker, 'config', None) or {}).get('stop_on', STOP_ON_BOTH)
 
         worker.stage_update.connect(self.on_stage_update)
         worker.progress_update.connect(self.on_progress_update)
@@ -253,7 +341,8 @@ class TrainingProgressDialog(QDialog):
         if metrics:
             self.update_plot()
             self._fill_table()
-        if any('/' in name for name in metrics):
+            self._show_space(metrics)
+        if any('/' in name and name not in ADDED_KEYS for name in metrics):  # Ultralytics' own names
             self.log(self._epoch_log(epoch, total_epochs, metrics, saved))
         else:
             self.log(self._short_log(epoch, total_epochs, metrics))
@@ -261,10 +350,13 @@ class TrainingProgressDialog(QDialog):
     def _record(self, epoch, metrics):
         """Keep the epoch's values.
 
-        Returns None, or how this epoch became the saved model: 'better' fitness than before, or 'equal'.
-        Ultralytics replaces best.pt on equal fitness too, so the saved model is then this later epoch.
+        Returns {file: how this epoch became that saved model}, for best.pt and best_pq.pt: 'better' than before,
+        'equal' (Ultralytics replaces best.pt on equal fitness too, and best_pq.pt follows the same rule, so the
+        saved model is then this later epoch), or None when this epoch was not saved as it.
         """
-        previous = self.saved_values.get('fitness')
+        previous_fitness = self.saved_values.get('fitness')
+        previous_pq = self.pq_values.get(PQ_KEY)
+        earlier_pq = [value for _, value in self.history.get(PQ_KEY, [])]
         self.latest, self.latest_epoch = dict(metrics), epoch
         for name, value in metrics.items():
             if name in NOT_LISTED or isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -278,11 +370,19 @@ class TrainingProgressDialog(QDialog):
                     better = best is None or (value < best[0] if _lower_is_better(name) else value > best[0])
                 if better:
                     self.best[name] = (value, epoch)
+        saved = {'best.pt': None, BEST_PQ_NAME: None}
         fitness, best_fitness = metrics.get('fitness'), metrics.get('best_fitness')
         if fitness is not None and best_fitness is not None and fitness == best_fitness:
             self.saved_epoch, self.saved_values = epoch, dict(metrics)
-            return 'equal' if previous is not None and fitness <= previous else 'better'
-        return None
+            saved['best.pt'] = 'equal' if previous_fitness is not None and fitness <= previous_fitness else 'better'
+        pq = metrics.get(PQ_KEY)
+        if pq is not None:
+            # The trainer says which PQ is best_pq.pt's; a trainer that does not is held to the same rule here.
+            best_pq = metrics.get('best_pq', max(earlier_pq + [pq]))
+            if pq == best_pq:
+                self.pq_epoch, self.pq_values = epoch, dict(metrics)
+                saved[BEST_PQ_NAME] = 'equal' if previous_pq is not None and pq <= previous_pq else 'better'
+        return saved
 
     def _rows(self):
         """(name, label, tip) for each value to list, in plotting order."""
@@ -291,8 +391,11 @@ class TrainingProgressDialog(QDialog):
             for line in panel.lines:
                 if line.key in self.history:
                     tip = ROW_TIPS['loss'] if panel.axis == 'Loss' else (
+                        ROW_TIPS['box_only'] if line.key in BOX_ONLY_KEYS else
                         ROW_TIPS['recall_app'] if line.key.startswith('metrics/recall_conf') else
-                        ROW_TIPS['mAP'] if panel.axis == 'mAP' else '')
+                        ROW_TIPS['mAP'] if panel.axis == 'mAP' else
+                        ROW_TIPS['pq'] if panel.axis == 'Quality' else
+                        ROW_TIPS['objects'] if panel.axis == 'Objects' else '')
                     rows.append((line.key, line.row, tip))
                     listed.add(line.key)
         if 'fitness' in self.history:
@@ -307,16 +410,20 @@ class TrainingProgressDialog(QDialog):
         rows = self._rows()
         table = self.metrics_table
         table.setRowCount(len(rows))
-        saved = f'Saved model (epoch {self.saved_epoch})' if self.saved_epoch else 'Saved model'
-        table.horizontalHeaderItem(3).setText(saved)
+        table.horizontalHeaderItem(BEST_COLUMN).setText(
+            f'best.pt (epoch {self.saved_epoch})' if self.saved_epoch else 'best.pt')
+        table.horizontalHeaderItem(BEST_PQ_COLUMN).setText(
+            f'{BEST_PQ_NAME} (epoch {self.pq_epoch})' if self.pq_epoch else BEST_PQ_NAME)
+        table.setColumnHidden(BEST_PQ_COLUMN, self.pq_epoch is None)
         table.horizontalHeaderItem(1).setText(f'Epoch {self.latest_epoch}' if self.latest_epoch else 'This epoch')
         for row, (name, label, tip) in enumerate(rows):
             best = self.best.get(name)
             cells = (
                 label,
-                self._number(self.latest.get(name)),
-                f'{best[0]:.4f} (epoch {best[1]})' if best else '',
-                self._number(self.saved_values.get(name)),
+                self._number(self.latest.get(name), name),
+                f'{self._number(best[0], name)} (epoch {best[1]})' if best else '',
+                self._number(self.saved_values.get(name), name),
+                self._number(self.pq_values.get(name), name),
             )
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
@@ -327,8 +434,21 @@ class TrainingProgressDialog(QDialog):
                 table.setItem(row, column, item)
 
     @staticmethod
-    def _number(value):
-        return '' if value is None else f'{value:.4f}'
+    def _number(value, name=None):
+        if value is None:
+            return ''
+        return f'{value:.0f}' if name in COUNT_KEYS else f'{value:.4f}'
+
+    def _show_space(self, metrics):
+        size = metrics.get('checkpoint_bytes')
+        if size is None:
+            return
+        snapshots = int(metrics.get('snapshot_count') or 0)
+        kept = 'last.pt, best.pt' + (f', {BEST_PQ_NAME}' if self.pq_epoch else '')
+        if snapshots:
+            kept += f" and {snapshots} weights-only snapshot{'s' if snapshots != 1 else ''}"
+        self.space_label.setText(f'Checkpoints in this run: {megabytes(size)} ({kept})')
+        self.space_label.show()
 
     def _epoch_log(self, epoch, total_epochs, metrics, saved):
         """Every value of the epoch, a few lines per epoch."""
@@ -341,25 +461,45 @@ class TrainingProgressDialog(QDialog):
                               f"{self._number(metrics.get(validation)) or '-'}")
         if losses:
             lines.append("  Loss (training / validation): " + ", ".join(losses))
-        for word in ('Box', 'Mask'):
-            values = [f"{line.legend} {metrics[line.key]:.4f}" for panel in PANELS if panel.group == word
-                      for line in panel.lines if line.key in metrics]
+        for word, title in (('Box', 'Box'), ('Mask', 'Mask'), ('PQ', AT_APP_CONFIDENCE.capitalize()),
+                            ('Boxes only', f'Box-only frames {AT_APP_CONFIDENCE}')):
+            values = [f"{line.legend} {self._number(metrics[line.key], line.key)}" for panel in PANELS
+                      if panel.group == word for line in panel.lines if line.key in metrics]
             if values:
-                lines.append(f"  {word}: " + ", ".join(values))
-        if self.saved_epoch:
-            note = f"  Saved model (best.pt): epoch {self.saved_epoch}"
-            if saved == 'better':
-                note += f", new best (fitness {metrics['fitness']:.4f})"
-            elif saved == 'equal':
-                note += f", same fitness as the best before ({metrics['fitness']:.4f}), so best.pt is replaced"
+                lines.append(f"  {title}: " + ", ".join(values))
+        for name, epoch_saved, score, value in (
+                ('best.pt', self.saved_epoch, 'fitness', metrics.get('fitness')),
+                (BEST_PQ_NAME, self.pq_epoch, 'PQ', metrics.get(PQ_KEY))):
+            if not epoch_saved or value is None:
+                continue
+            note = f"  {name}: epoch {epoch_saved}"
+            if saved.get(name) == 'better':
+                note += f", new best ({score} {value:.4f})"
+            elif saved.get(name) == 'equal':
+                note += f", same {score} as the best before ({value:.4f}), so {name} is replaced"
             else:
-                waited = epoch - self.saved_epoch
-                patience = metrics.get('patience')
-                note += f"; {waited} epoch{'s' if waited != 1 else ''} without improvement"
-                if patience is not None and patience < float('inf'):
-                    note += f", training stops at {int(patience)}"
+                waited = epoch - epoch_saved
+                note += f"; {waited} epoch{'s' if waited != 1 else ''} without a higher {score}"
             lines.append(note)
+        stopping = self._stopping_note(epoch, metrics)
+        if stopping:
+            lines.append(stopping)
         return "\n".join(lines)
+
+    def _stopping_note(self, epoch, metrics):
+        """How long the score(s) early stopping waits for have stalled, and its limit."""
+        patience = metrics.get('patience')
+        if patience is None or patience == float('inf') or not self.saved_epoch:
+            return None
+        stop_on = self.stop_on if PQ_KEY in metrics else STOP_ON_MAP
+        waited = metrics.get('waited')
+        if waited is None:  # a trainer that does not say: Ultralytics' rule on fitness
+            waited, stop_on = epoch - self.saved_epoch, STOP_ON_MAP
+        waited = int(waited)
+        if not waited:
+            return None
+        return (f"  Early stopping: {waited} of {int(patience)} epochs in which "
+                f"{STOP_ON_LABELS.get(stop_on, STOP_ON_LABELS[STOP_ON_BOTH])}")
 
     def _short_log(self, epoch, total_epochs, metrics):
         """The one-line log the other trainings have always had."""
@@ -370,6 +510,8 @@ class TrainingProgressDialog(QDialog):
                 log_msg += f" - Mask IoU@0.5: {metrics.get('Mask_IoU@0.5', 0):.4f}"
             else:
                 log_msg += f" - mAP50: {metrics.get('mAP50', 0):.4f}"
+            if PQ_KEY in metrics:
+                log_msg += f" - PQ {AT_APP_CONFIDENCE}: {metrics[PQ_KEY]:.4f}"
         return log_msg
 
     def _init_empty_plot(self):
@@ -410,6 +552,8 @@ class TrainingProgressDialog(QDialog):
                 axis.set_ylim(low - margin, high + margin)
             if self.saved_epoch:
                 axis.axvline(self.saved_epoch, color=REFERENCE_INK, linestyle=':', linewidth=1)
+            if self.pq_epoch:
+                axis.axvline(self.pq_epoch, color=REFERENCE_INK, linestyle='-.', linewidth=1)
             axis.set_title(panel.title, fontsize=9)
             axis.set_xlabel('Epoch', fontsize=8)
             axis.set_ylabel(panel.axis, fontsize=8)
@@ -420,10 +564,11 @@ class TrainingProgressDialog(QDialog):
                 axis.spines[side].set_visible(False)
             if plotted > 1:
                 axis.legend(fontsize=7, frameon=False)
-        if self.saved_epoch:
-            self.figure.suptitle(f'Dotted line: the saved model (best.pt), epoch {self.saved_epoch}',
-                                 fontsize=8, color=REFERENCE_INK)
-        self.figure.tight_layout(rect=(0, 0, 1, 0.96) if self.saved_epoch else (0, 0, 1, 1))
+        marks = ([f'Dotted line: best.pt (mAP fitness), epoch {self.saved_epoch}'] if self.saved_epoch else []) + (
+            [f'Dash-dot line: {BEST_PQ_NAME} (PQ), epoch {self.pq_epoch}'] if self.pq_epoch else [])
+        if marks:
+            self.figure.suptitle('. '.join(marks), fontsize=8, color=REFERENCE_INK)
+        self.figure.tight_layout(rect=(0, 0, 1, 0.96) if marks else (0, 0, 1, 1))
         self.canvas.draw()
 
     @pyqtSlot(str, dict)
@@ -438,15 +583,32 @@ class TrainingProgressDialog(QDialog):
 
         msg = f"Training complete!\nModel saved to: {model_path}\n\n"
         if self.saved_epoch:
-            msg += f"Saved model: epoch {self.saved_epoch}, validated again after the last epoch.\n"
-        msg += "Final Metrics:\n"
+            msg += f"best.pt: epoch {self.saved_epoch} (highest mAP fitness), validated again after the last epoch.\n"
+        if self.pq_epoch:
+            msg += f"{BEST_PQ_NAME}: epoch {self.pq_epoch} (highest PQ).\n"
+        msg += "Final Metrics (best.pt):\n"
         for key, value in final_metrics.items():
             msg += f"  {key}: {value:.4f}\n"
+        msg += self.saved_models_summary(model_path)
 
         self.log(msg)
 
         self.stop_btn.setEnabled(False)
         self.close_btn.setEnabled(True)
+
+    @staticmethod
+    def saved_models_summary(model_path):
+        """The run's kept models side by side, from saved_models.json beside best.pt; '' when there is none."""
+        weights = Path(model_path).parent if model_path else None
+        models = read_saved_models(weights) if weights else {}
+        if not models:
+            return ''
+        text = ('\nSaved models (scores from the epoch each was validated during training; '
+                f'found, false and missed at confidence {APP_CONFIDENCE}):\n' + comparison_text(models) + '\n')
+        comparison = weights.parent / COMPARISON_NAME
+        if comparison.exists():
+            text += f'Also in {comparison}, with PQ for each colony.\n'
+        return text
 
     @pyqtSlot(str)
     def on_training_failed(self, error_message):
@@ -616,9 +778,39 @@ class TrainingConfigDialog(QDialog):
         self.patience_spin.setSuffix(" epochs")
         self.patience_spin.setToolTip("Stop training if no improvement for this many epochs")
         params_layout.addRow("Patience:", self.patience_spin)
-        
+
+        # Mask trainings keep best.pt (mAP fitness), best_pq.pt (PQ) and weights-only snapshots.
+        self.keeps_models = not (self.stage2 or self.sahi or self.beehavesque)
+        if self.keeps_models:
+            self.stop_on_combo = QComboBox()
+            for value, label in STOP_ON_CHOICES:
+                self.stop_on_combo.addItem(label, value)
+            self.stop_on_combo.setToolTip(
+                'Training keeps two best models: best.pt, the epoch with the highest mAP fitness (box + mask '
+                f'mAP50-95, as Ultralytics chooses), and {BEST_PQ_NAME}, the epoch with the highest panoptic quality '
+                f'at confidence {APP_CONFIDENCE}. Early stopping waits Patience epochs without improvement in the '
+                'score(s) chosen here; with both, neither best is cut short.')
+            params_layout.addRow("Early Stopping:", self.stop_on_combo)
+
+            self.snapshots_spin = QSpinBox()
+            self.snapshots_spin.setRange(0, MAX_SNAPSHOTS)
+            self.snapshots_spin.setValue(DEFAULT_SNAPSHOTS)
+            self.snapshots_spin.setToolTip(
+                'Weights-only checkpoints spread across the run, named by epoch (with 5: at 20, 40, 60 and 80% of '
+                'the epochs and the last epoch). Each is about a third of a full checkpoint and loads like any '
+                'model, for Run on Current Frame or scoring. 0 keeps none.')
+            self.snapshots_spin.valueChanged.connect(self.on_snapshots_changed)
+            params_layout.addRow("Snapshots:", self.snapshots_spin)
+
         params_group.setLayout(params_layout)
         layout.addWidget(params_group)
+
+        if self.keeps_models:
+            # Below the group, as the full-resolution note: a wrapped label in a form row is cut short.
+            self.space_note = QLabel()
+            self.space_note.setWordWrap(True)
+            layout.addWidget(self.space_note)
+            self.on_snapshots_changed(self.snapshots_spin.value())
 
         # Below the group, not inside the form: a wrapped label in a form row is cut short.
         self.full_resolution_note = QLabel(
@@ -980,6 +1172,14 @@ class TrainingConfigDialog(QDialog):
         self.layout().activate()
         self.adjustSize()
 
+    def on_snapshots_changed(self, count):
+        total = 3 * FULL_CHECKPOINT_BYTES + count * WEIGHTS_ONLY_BYTES
+        self.space_note.setText(
+            f'Checkpoints per run, in the project folder: last.pt, best.pt and {BEST_PQ_NAME} with optimizer state '
+            f'(about {megabytes(FULL_CHECKPOINT_BYTES)} each for yolov8s-seg) and {count} weights-only '
+            f'snapshot{"s" if count != 1 else ""} (about {megabytes(WEIGHTS_ONLY_BYTES)} each): '
+            f'about {megabytes(total)} in all.')
+
     def on_model_type_changed(self, type_text):
         """Keep the default experiment name aligned with the selected model type."""
         if self.stage2 or self.sahi or self.beehavesque or self.instance_focused:
@@ -1041,6 +1241,9 @@ class TrainingConfigDialog(QDialog):
         }
         if self.start_from:
             config['start_weights'] = self.start_combo.currentData()  # None: standard weights
+        if self.keeps_models:
+            config['stop_on'] = self.stop_on_combo.currentData()
+            config['snapshots'] = self.snapshots_spin.value()
 
         # Add model type for coarse YOLO training
         if not (self.stage2 or self.sahi or self.beehavesque or self.instance_focused):

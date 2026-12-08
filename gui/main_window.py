@@ -30,7 +30,7 @@ from .hive_chamber_toolbar import HiveChamberToolbar
 from .sam2_toolbar import SAM2Toolbar
 from .sam2_training_dialog import SAM2TrainingConfigDialog
 from .dialogs import VideoImportDialog, ProjectDialog, ProjectVideoImportDialog, TrainingMaskCopyDialog
-from .training_dialog import TrainingConfigDialog, TrainingProgressDialog
+from .training_dialog import TrainingConfigDialog, TrainingProgressDialog, choose_model_to_load
 from .validation_dialog import ValidationConfigDialog, ValidationProgressDialog
 from .validation_worker import ValidationWorker
 from .frame_level_validation_dialog import FrameLevelValidationConfigDialog, FrameLevelValidationProgressDialog
@@ -9490,15 +9490,10 @@ class MainWindow(QMainWindow):
                 target_label = target_labels.get(model_type, 'coarse YOLO toolbar')
                 msg += f"Would you like to load the new {model_type} model into the {target_label}?"
                 
-                reply = QMessageBox.question(
-                    self,
-                    "Training Complete",
-                    msg,
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes
-                )
-                
-                if reply == QMessageBox.StandardButton.Yes:
+                # best.pt unless the user picks best_pq.pt, when the run kept it from another epoch
+                chosen = choose_model_to_load(self, "Training Complete", msg, model_path)
+                if chosen:
+                    model_path = chosen
                     # Load the new model
                     from pathlib import Path
                     if Path(model_path).exists():
@@ -9626,15 +9621,10 @@ class MainWindow(QMainWindow):
                 
                 msg += "Would you like to load the new model into the fine YOLO toolbar?"
                 
-                reply = QMessageBox.question(
-                    self,
-                    "Training Complete",
-                    msg,
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes
-                )
-                
-                if reply == QMessageBox.StandardButton.Yes:
+                # best.pt unless the user picks best_pq.pt, when the run kept it from another epoch
+                chosen = choose_model_to_load(self, "Training Complete", msg, model_path)
+                if chosen:
+                    model_path = chosen
                     # Load the new model
                     from pathlib import Path
                     if Path(model_path).exists():

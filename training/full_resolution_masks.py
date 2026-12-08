@@ -42,11 +42,13 @@ class FrameMasks:
 
     `instances[i]` is (layer, top, left, mask) for the label file's instance i, or None for an empty mask.
     Instances in the same layer share no pixel, so each layer can be drawn as one label image.
+    `video` is the frame's video name when the label file records it, else None.
     """
 
-    def __init__(self, shape, instances):
+    def __init__(self, shape, instances, video=None):
         self.shape = tuple(int(v) for v in shape)
         self.instances = instances
+        self.video = video
 
     @classmethod
     def read(cls, sidecar):
@@ -65,7 +67,7 @@ class FrameMasks:
             rows, cols = extents[layer][label - 1]
             mask = layers[layer][rows, cols] == label
             instances.append((layer, rows.start, cols.start, torch.from_numpy(np.ascontiguousarray(mask))))
-        return cls(record['shape'], instances)
+        return cls(record['shape'], instances, record.get('video'))
 
     def targets(self, indices, device):
         """Label images of the chosen instances (target t drawn as t + 1) and each one's area, on `device`."""
