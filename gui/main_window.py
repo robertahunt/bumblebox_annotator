@@ -1174,6 +1174,12 @@ class MainWindow(QMainWindow):
 
         view_menu.addSeparator()
 
+        # The colony-day's brood map outlined over the frame, to draw the hive mask against (read only).
+        from gui.brood_map_overlay import BroodMapLayer
+        self.brood_map_layer = BroodMapLayer(self, self.canvas, view_menu)
+
+        view_menu.addSeparator()
+
         # Close-up of the image under the cursor, in the corner of the canvas.
         from gui import magnifier
         self.magnifier_action = QAction("Show &Magnifier", self)

@@ -93,7 +93,10 @@ class ImageCanvas(QGraphicsView):
         self.image_item = None
         self.current_image = None
         self.image_path = None
-        
+        # Called with no arguments after each image is shown. Loading an image clears the scene, so a layer
+        # drawn over every frame (gui/brood_map_overlay.py) adds its items again here.
+        self.image_loaded_hooks = []
+
         # Tool state
         self.current_tool = 'pan'
         self.brush_size = 10
@@ -1170,7 +1173,9 @@ class ImageCanvas(QGraphicsView):
             0,
             lambda token=view_token, state=view_state: self._apply_initial_view(token, state)
         )
-    
+        for hook in list(self.image_loaded_hooks):
+            hook()
+
     def clear_image(self):
         """Clear the current image and all annotations"""
         self.clear_no_draw_zones()

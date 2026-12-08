@@ -396,6 +396,32 @@ not named after a colony. In Python, `pandas.read_csv` reads it, and
   until it is saved here or **Write CSVs for Every Labelled Image...** is run.
 - Its previous version is kept in `.nest_map_history/`, like the CSVs.
 
+## The brood map in the main annotator
+
+To draw or check a hive mask against the brood map, the main annotator can outline the map
+over a recording's frames. Turn it on with **View > Show Brood Map** (Ctrl+Shift+N).
+
+- **Which map:** the map of the recording's colony-day. Recording
+  `col_17-2021-06-19_14-00-01` gets `col_17-2021-06-19-nest_image.json`. Recordings and
+  composites share the 4056 × 3040 pixel grid, so the map needs no shifting.
+- **Which project:** the nest map project the labeler was last left in. Choose another with
+  **View > Brood Map Project...**.
+- **What is drawn:** only the brood and nest components: egg patches and eggs, larvae,
+  pupae, queen brood, and wax, nectar and empty pots and pollen balls.
+  - Left out: the nest and arena outlines, since the hive mask is the nest outline.
+  - Also left out: the probes, the nectar source, the calibration line and ejected larvae,
+    which are not nest.
+- **How it looks:** thin outlines in this labeler's colours, with a dark edge so they show
+  on pale wax and on bees.
+- **Editing:** the outlines take no clicks, so every annotation tool works through them.
+  The map can't be edited there; edit it here.
+- **Updates:** a map saved here is read again at once.
+- **Status bar:** names the map shown, or says why there is none (no map for that day, or
+  no nest map project).
+- **The map is a whole-day composite:** it shows the nest with the bees taken away. Brood
+  under a bee standing at the nest's edge in the frame is outlined even though the frame
+  doesn't show it.
+
 ## Differences from LabelNests and LabelMe
 
 - Shapes are edited in this window. LabelMe is neither needed nor launched. LabelMe's

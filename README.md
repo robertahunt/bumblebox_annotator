@@ -217,6 +217,11 @@ nest map projects, which hold copies so the originals stay as they were. Open on
 **File > Open Project...** like any project; the 2021 data is `2021_vosnesenskii`. See
 [Nest Map Labeler](docs/nest_maps.md).
 
+**View > Show Brood Map** (Ctrl+Shift+N) outlines the brood map of a recording's colony-day
+over its frames in the main annotator, so a hive mask can be drawn against the brood and
+pots it should cover. See
+[the brood map in the main annotator](docs/nest_maps.md#the-brood-map-in-the-main-annotator).
+
 ## License
 
 MIT
