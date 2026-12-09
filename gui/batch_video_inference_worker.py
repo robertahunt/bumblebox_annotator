@@ -25,6 +25,7 @@ from core.aruco_parameter_optimizer import (
     optimize_aruco_parameter_bank,
 )
 from core.batch_video_processor import BatchVideoProcessor
+from core.inference_device import apply_inference_device
 from core.temporal_brood import TemporalBroodMap
 from core.brood_inference import brood_model_classes
 from core.temporal_hive_prior import TemporalHivePrior
@@ -589,7 +590,12 @@ class BatchVideoInferenceWorker(QThread):
                 self.log_message.emit(f"✓ Loaded chamber model: {Path(self.config['chamber_model_path']).name}")
             else:
                 self.log_message.emit("  (No chamber model - treating video as single chamber)")
-            
+
+            # Ultralytics never picks Apple's GPU on its own; ask for it on a Mac.
+            device = apply_inference_device(
+                [bee_model, hive_model, pollen_model, chamber_model, getattr(self, 'brood_model', None)])
+            self.log_message.emit(f"Inference device: {device}")
+
             # Set models to eval mode to disable gradient tracking (memory optimization)
             if hasattr(bee_model, 'model') and hasattr(bee_model.model, 'eval'):
                 bee_model.model.eval()

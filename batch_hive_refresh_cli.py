@@ -35,6 +35,7 @@ except ImportError:
     TORCH_AVAILABLE = False
 
 from core.batch_video_processor import BatchVideoProcessor
+from core.inference_device import apply_inference_device
 from core.temporal_hive_prior import TemporalHivePrior
 from core.temporal_hive_visualization import TemporalHiveOverlayWriter
 from core.video_inference_exporter import VideoInferenceExporter
@@ -565,6 +566,8 @@ def load_models(args: argparse.Namespace):
     if not args.no_pollen_model and args.pollen_model:
         pollen_model = YOLO(str(args.pollen_model))
         print(f"✓ Loaded pollen model: {args.pollen_model}")
+    # Ultralytics never picks Apple's GPU on its own; ask for it on a Mac.
+    print(f"Inference device: {apply_inference_device([hive_model, chamber_model, pollen_model])}")
     return hive_model, chamber_model, pollen_model
 
 
