@@ -178,6 +178,8 @@ suite = unittest.defaultTestLoader.loadTestsFromNames([
     'scripts.test_annotation_policy_gui',
     'scripts.test_batch_mask_exports',
     'scripts.test_aruco_detection_workers',
+    'scripts.test_aruco_bee_crops',
+    'scripts.test_aruco_tuning',
     'scripts.test_visible_nest_training',
 ])
 result = unittest.TextTestRunner(verbosity=1).run(suite)

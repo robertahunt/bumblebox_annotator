@@ -13,7 +13,7 @@ import concurrent.futures
 import json
 import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -128,6 +128,10 @@ class ArucoOptimizationResult:
     parameter_bank: List[Dict[str, float | int]]
     selected_candidates: List[ArucoCandidate]
     top_candidates: List[ArucoCandidate]
+    sampled_frames: List[str] = field(default_factory=list)  # "video name#frame index"
+    tuning_videos: List[str] = field(default_factory=list)
+    tag_size: Optional[Dict] = None  # automatic tag-size measurement, when used
+    frames_left_out_for_brightness: List[int] = field(default_factory=list)
 
     def to_dict(self) -> Dict:
         payload = asdict(self)
@@ -188,44 +192,208 @@ def load_tag_ids(path: str | Path) -> Set[int]:
     return out
 
 
-def sample_video_frames(video_path: Path, sample_count: int) -> Tuple[List[np.ndarray], List[int], int]:
+# Tuning frames whose mean brightness is further than this from the video's typical frame are
+# left out, e.g. while a camera's exposure settles at the start of a recording (2021 MJPEGs take
+# up to ~23 frames and start 5-15% off).
+STEADY_BRIGHTNESS_TOLERANCE = 0.03
+
+# Automatic tag-size cap: the largest tag seen, ignoring sizes beyond 1.5x the median (likely
+# misreads), plus the same 10% margin as the manual tag measurement. Needs this many tags.
+AUTO_TAG_SIZE_MARGIN = 1.10
+AUTO_TAG_SIZE_OUTLIER_FACTOR = 1.5
+AUTO_TAG_SIZE_MIN_TAGS = 10
+
+
+def _gray(frame: np.ndarray) -> np.ndarray:
+    return frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+
+def _video_frame_count(video_path: Path) -> Tuple[int, bool]:
+    """Frame count, and whether the container reported it (so frames can be reached by seeking).
+
+    Raw MJPEG files report nonsense (a huge negative count); those are counted by reading."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video for ArUco optimization: {video_path}")
+    try:
+        reported = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if reported > 0:
+            return reported, True
+        count = 0
+        while cap.grab():
+            count += 1
+        return count, False
+    finally:
+        cap.release()
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    if total_frames > 0:
-        indices = np.linspace(0, max(0, total_frames - 1), max(1, sample_count), dtype=int)
-        frame_indices = sorted(set(int(idx) for idx in indices))
-    else:
-        frame_indices = list(range(max(1, sample_count)))
 
-    frames = []
-    used_indices = []
-    for frame_index in frame_indices:
-        if total_frames > 0:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            continue
-        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        frames.append(gray)
-        used_indices.append(frame_index)
-        if total_frames <= 0 and len(frames) >= sample_count:
-            break
+def _read_frames(video_path: Path, indices: Sequence[int], seekable: bool) -> Dict[int, np.ndarray]:
+    cap = cv2.VideoCapture(str(video_path))
+    frames = {}
+    try:
+        if seekable:
+            for index in indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    frames[int(index)] = _gray(frame)
+        else:
+            wanted = set(int(index) for index in indices)
+            index = 0
+            while wanted and cap.grab():
+                if index in wanted:
+                    ok, frame = cap.retrieve()
+                    if ok and frame is not None:
+                        frames[index] = _gray(frame)
+                    wanted.discard(index)
+                index += 1
+    finally:
+        cap.release()
+    return frames
 
-    cap.release()
 
+def _choose_steady_frames(frames: Dict[int, np.ndarray], count: int) -> Tuple[List[int], List[int]]:
+    """Pick `count` frames spread through the candidates, skipping frames whose brightness is off
+    the typical (median) level. Returns (chosen, left out for brightness)."""
+    indices = sorted(frames)
+    level = {index: float(frames[index][::8, ::8].mean()) for index in indices}
+    typical = float(np.median(list(level.values())))
+    tolerance = STEADY_BRIGHTNESS_TOLERANCE * max(typical, 1.0)
+    steady = [index for index in indices if abs(level[index] - typical) <= tolerance]
+    wanted = min(count, len(indices))
+    if len(steady) < wanted:
+        steady = sorted(sorted(indices, key=lambda index: abs(level[index] - typical))[:wanted])
+    if len(steady) > wanted:
+        # The middle of each of `wanted` equal stretches of the steady frames.
+        steady = [steady[int((part + 0.5) * len(steady) / wanted)] for part in range(wanted)]
+    skipped = [index for index in indices if abs(level[index] - typical) > tolerance]
+    return steady, skipped
+
+
+def sample_video_frames(
+    video_path: Path,
+    sample_count: int,
+    details: Optional[Dict] = None,
+) -> Tuple[List[np.ndarray], List[int], int]:
+    """Gray frames spread evenly through the video, avoiding frames of unusual brightness.
+
+    Twice as many candidates as needed are read; frames more than 3% off the typical
+    brightness are left out, and the rest are thinned evenly. `details`, if given, receives
+    the frame count and the frames left out."""
+    total_frames, seekable = _video_frame_count(Path(video_path))
+    if total_frames <= 0:
+        raise RuntimeError(f"No readable frames sampled from: {video_path}")
+    sample_count = max(1, int(sample_count))
+    candidate_count = min(total_frames, max(2 * sample_count, 6))
+    candidates = sorted(set(int(round(value)) for value in np.linspace(0, total_frames - 1, candidate_count)))
+    frames = _read_frames(Path(video_path), candidates, seekable)
     if not frames:
         raise RuntimeError(f"No readable frames sampled from: {video_path}")
-    return frames, used_indices, total_frames
+    chosen, skipped = _choose_steady_frames(frames, sample_count)
+    if details is not None:
+        details.update({'frame_count': total_frames, 'frame_count_reported': seekable,
+                        'skipped_for_brightness': skipped})
+    return [frames[index] for index in chosen], chosen, total_frames
 
 
-def build_parameter_grid(
+def sample_frames_across_videos(
+    video_paths: Sequence[Path],
+    sample_count: int,
+) -> Tuple[List[np.ndarray], List[Tuple[str, int]]]:
+    """`sample_count` frames from videos spread evenly through the list (sorted by name, which
+    is recording order for time-stamped names), chosen within each video as in
+    sample_video_frames. A video that can't be read is replaced by the next unused one."""
+    videos = sorted((Path(path) for path in video_paths), key=lambda path: path.name)
+    if not videos:
+        raise RuntimeError("No videos to sample ArUco tuning frames from.")
+    sample_count = max(1, int(sample_count))
+    picks = min(len(videos), sample_count)
+    order = [videos[i] for i in sorted(set(int(round(v)) for v in np.linspace(0, len(videos) - 1, picks)))]
+    order += [video for video in videos if video not in order]
+    per_video = int(np.ceil(sample_count / picks))
+    frames, sources = [], []
+    for video in order:
+        remaining = sample_count - len(frames)
+        if remaining <= 0:
+            break
+        try:
+            video_frames, indices, _ = sample_video_frames(video, min(per_video, remaining))
+        except RuntimeError:
+            continue
+        frames += video_frames
+        sources += [(video.name, index) for index in indices]
+    if not frames:
+        raise RuntimeError("No readable frames in any of the videos to tune ArUco on.")
+    return frames, sources
+
+
+def measure_tag_perimeter_rates(
+    frames: Sequence[np.ndarray],
+    dictionary_key: str,
+    parameter_space: Dict[str, Sequence[float | int]],
+    allowed_tag_ids: Optional[Set[int]] = None,
+    excluded_tag_ids: Optional[Set[int]] = None,
+    workers: int = 1,
+) -> List[float]:
+    """Perimeter rates (corner perimeter / longest frame side) of tags decoded with no upper size
+    limit, once per tag per frame. Uses the sweep's smallest, middle and largest threshold window
+    with its middle threshold constant."""
+    base = {key: values[0] for key, values in parameter_space.items() if values}
+    windows = sorted(set(parameter_space.get("adaptiveThreshWinSizeMax", [23])))
+    constants = sorted(parameter_space.get("adaptiveThreshConstant", [7]))
+    base["adaptiveThreshConstant"] = constants[len(constants) // 2]
+    base["maxMarkerPerimeterRate"] = 4.0
+    win_min = int(base.get("adaptiveThreshWinSizeMin", 3))
+    settings = [
+        {**base, "adaptiveThreshWinSizeMax": window}
+        for window in sorted({windows[0], windows[len(windows) // 2], windows[-1]})
+        if window > win_min
+    ] or [{**base, "adaptiveThreshWinSizeMax": win_min + 2}]
+    dictionary = cv2.aruco.getPredefinedDictionary(ARUCO_DICTIONARIES[dictionary_key])
+
+    def detect(job):
+        frame_index, params = job
+        detector = cv2.aruco.ArucoDetector(dictionary, _detector_params_from_dict(params))
+        frame = frames[frame_index]
+        corners, ids, _ = detector.detectMarkers(frame)
+        found = []
+        if ids is not None:
+            for corner, marker_id in zip(corners, ids.ravel().tolist()):
+                marker_id = int(marker_id)
+                if excluded_tag_ids and marker_id in excluded_tag_ids:
+                    continue
+                if allowed_tag_ids is not None and marker_id not in allowed_tag_ids:
+                    continue
+                points = np.asarray(corner, dtype=np.float32).reshape(-1, 2)
+                found.append((frame_index, marker_id, points.mean(axis=0),
+                              _corner_perimeter_rate(points, frame.shape[1], frame.shape[0])))
+        return found
+
+    jobs = [(frame_index, params) for frame_index in range(len(frames)) for params in settings]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(int(workers), len(jobs)))) as executor:
+        results = list(executor.map(detect, jobs))
+    tags = []  # (frame, id, centre, rate): the same tag seen by several settings counts once
+    for found in results:
+        for frame_index, marker_id, centre, rate in found:
+            if not any(f == frame_index and i == marker_id and np.hypot(*(c - centre)) < 5 for f, i, c, _ in tags):
+                tags.append((frame_index, marker_id, centre, rate))
+    return [rate for *_, rate in tags]
+
+
+def automatic_max_perimeter_rate(rates: Sequence[float]) -> Optional[float]:
+    """Largest plausible tag perimeter rate plus a 10% margin, or None with too few tags."""
+    if len(rates) < AUTO_TAG_SIZE_MIN_TAGS:
+        return None
+    typical = float(np.median(rates))
+    plausible = [rate for rate in rates if rate <= AUTO_TAG_SIZE_OUTLIER_FACTOR * typical]
+    return round(max(plausible) * AUTO_TAG_SIZE_MARGIN, 6)
+
+
+def parameter_space(
     profile: str,
     sweep_overrides: Optional[Dict[str, Sequence[float | int]]] = None,
-    max_combinations: Optional[int] = None,
-) -> List[Dict[str, float | int]]:
+) -> Dict[str, List[float | int]]:
+    """The profile's values for each swept parameter, with any overrides applied."""
     profile_key = str(profile or "daily").strip().lower()
     if profile_key not in PROFILE_PARAMETER_SPACE:
         raise ValueError(f"profile must be one of {sorted(PROFILE_PARAMETER_SPACE)}")
@@ -242,7 +410,15 @@ def build_parameter_grid(
                 parsed.append(int(value))
         if parsed:
             space[key] = sorted(set(parsed))
+    return space
 
+
+def build_parameter_grid(
+    profile: str,
+    sweep_overrides: Optional[Dict[str, Sequence[float | int]]] = None,
+    max_combinations: Optional[int] = None,
+) -> List[Dict[str, float | int]]:
+    space = parameter_space(profile, sweep_overrides)
     keys = list(space.keys())
     grid = []
 
@@ -510,13 +686,66 @@ def optimize_aruco_parameter_bank(
     workers: Optional[int] = None,
     progress_callback: Optional[ProgressCallback] = None,
     stop_requested: Optional[StopCallback] = None,
+    tuning_videos: Optional[Sequence[str | Path]] = None,
+    run_name: Optional[str] = None,
+    auto_tag_size: bool = False,
+    log_callback: Optional[Callable[[str], None]] = None,
 ) -> ArucoOptimizationResult:
+    """Tune a parameter bank on frames from `video_path`, or from `tuning_videos` when given
+    (one bank for several videos, e.g. a colony-day folder). With `auto_tag_size`, the largest
+    tag size allowed (maxMarkerPerimeterRate) is measured from the sampled frames first."""
     resolved_video = Path(video_path).expanduser().resolve()
     dictionary_key = normalize_dictionary_name(dictionary_name)
-    frames, frame_indices, _total_frames = sample_video_frames(resolved_video, max(1, int(sample_frames)))
-    grid = build_parameter_grid(profile, sweep_overrides=sweep_overrides, max_combinations=max_combinations)
+    log = log_callback or (lambda message: None)
+    sample_details: Dict = {}
+    if tuning_videos and len(tuning_videos) > 1:
+        frames, sources = sample_frames_across_videos(
+            [Path(path).expanduser().resolve() for path in tuning_videos], max(1, int(sample_frames)))
+        frame_indices = [index for _, index in sources]
+        log(f"    Tuning on {len(frames)} frames from {len({name for name, _ in sources})} "
+            f"of {len(tuning_videos)} videos")
+    else:
+        frames, frame_indices, _total_frames = sample_video_frames(
+            resolved_video, max(1, int(sample_frames)), details=sample_details)
+        sources = [(resolved_video.name, index) for index in frame_indices]
+        skipped = sample_details.get('skipped_for_brightness') or []
+        log(f"    Tuning on frames {frame_indices} of {sample_details.get('frame_count')}"
+            + (f"; left out {len(skipped)} of different brightness ({skipped})" if skipped else ""))
     allowed_ids = {int(item) for item in allowed_tag_ids} if allowed_tag_ids else None
     excluded_ids = {int(item) for item in excluded_tag_ids} if excluded_tag_ids else None
+
+    tag_size = None
+    if auto_tag_size:
+        space = parameter_space(profile, sweep_overrides)
+        rates = measure_tag_perimeter_rates(frames, dictionary_key, space, allowed_ids, excluded_ids,
+                                            workers=_resolve_worker_count(workers, 3 * len(frames)))
+        cap = automatic_max_perimeter_rate(rates)
+        frame_max = max(frames[0].shape[:2])
+        configured = max(float(value) for value in space["maxMarkerPerimeterRate"])
+        typical = float(np.median(rates)) if rates else 0.0
+        plausible = [rate for rate in rates if rate <= AUTO_TAG_SIZE_OUTLIER_FACTOR * typical]
+        tag_size = {
+            'tags_measured': len(rates),
+            'median_side_px': round(typical * frame_max / 4, 1) if rates else None,
+            'largest_side_px': round(max(plausible) * frame_max / 4, 1) if plausible else None,
+            'ignored_as_too_large': len(rates) - len(plausible),
+            'configured_max_perimeter_rate': configured,
+            'max_perimeter_rate': cap,
+        }
+        if cap is None:
+            log(f"    Tag size: only {len(rates)} tags found (need {AUTO_TAG_SIZE_MIN_TAGS}); "
+                f"keeping the configured max perimeter {configured}")
+        elif cap <= min(float(value) for value in space["minMarkerPerimeterRate"]):
+            tag_size['max_perimeter_rate'] = None
+            log(f"    Tag size: measured max perimeter {cap} is not above the minimum; keeping {configured}")
+        else:
+            sweep_overrides = {**(sweep_overrides or {}), "maxMarkerPerimeterRate": [cap]}
+            ignored = tag_size['ignored_as_too_large']
+            log(f"    Tag size: {len(rates)} tags, median side {tag_size['median_side_px']} px, largest "
+                f"{tag_size['largest_side_px']} px"
+                + (f" (ignored {ignored} over 1.5x the median)" if ignored else "")
+                + f"; max perimeter {cap} (configured {configured})")
+    grid = build_parameter_grid(profile, sweep_overrides=sweep_overrides, max_combinations=max_combinations)
 
     evaluated = []
     total = len(grid)
@@ -586,7 +815,7 @@ def optimize_aruco_parameter_bank(
         candidate.rank = rank
 
     selected_candidates = _select_parameter_bank(evaluated, bank_size=bank_size)
-    run_dir = Path(output_dir).expanduser().resolve() / resolved_video.stem / "aruco_parameter_bank"
+    run_dir = Path(output_dir).expanduser().resolve() / (run_name or resolved_video.stem) / "aruco_parameter_bank"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     candidates_csv = run_dir / "candidate_scores.csv"
@@ -646,6 +875,10 @@ def optimize_aruco_parameter_bank(
         parameter_bank=[dict(candidate.params) for candidate in selected_candidates],
         selected_candidates=selected_candidates,
         top_candidates=evaluated[: min(20, len(evaluated))],
+        sampled_frames=[f"{name}#{index}" for name, index in sources],
+        tuning_videos=[str(Path(path)) for path in (tuning_videos or [resolved_video])],
+        tag_size=tag_size,
+        frames_left_out_for_brightness=list(sample_details.get('skipped_for_brightness') or []),
     )
 
     with Path(result.summary_json_path).open("w") as f:

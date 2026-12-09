@@ -50,6 +50,12 @@ def load_saved_defaults():
         except (TypeError, ValueError):
             return default
 
+    def bool_value(key, default):
+        value = settings.value(key, default)
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes"}
+        return bool(value)
+
     def list_value(key, default, cast):
         raw = settings.value(key, "", type=str)
         raw = str(raw).strip().strip('"') if raw is not None else ""
@@ -121,6 +127,8 @@ def load_saved_defaults():
         "aruco_workers": int_value("aruco/workers", max(1, min(15, (os.cpu_count() or 2) - 1))),
         "aruco_detection_workers": max(1, int_value("aruco/detection_workers", 8)),
         "aruco_expected_tags": float_value("aruco/expected_tags", 0.0),
+        "aruco_tuning_scope": "folder" if text_value("aruco/tuning_scope", "video") == "folder" else "video",
+        "aruco_auto_tag_size": bool_value("aruco/auto_tag_size", False),
         "aruco_sweep_overrides": aruco_sweep_overrides,
     }
 
@@ -203,7 +211,17 @@ def parse_args():
                         default=saved['aruco_detection_workers'],
                         help='Concurrent ArUco detector calls per frame (default: saved setting or 8; 1 = serial). '
                              'Separate from --aruco-workers, which controls parameter optimization.')
+    parser.add_argument('--aruco-full-frame', action='store_true',
+                        help='Search the whole frame for tags instead of only around each bee. Finds the same '
+                             'tags; slower. For checking the faster default.')
     parser.add_argument("--expected-tags", type=float, default=saved["aruco_expected_tags"])
+    parser.add_argument("--aruco-tune-per", choices=["video", "folder"], default=saved["aruco_tuning_scope"],
+                        help="Tune the ArUco parameter bank for each video, or once for each folder of videos "
+                             "(e.g. one colony-day) on frames spread across that folder's videos in the batch.")
+    parser.add_argument("--aruco-auto-tag-size", action=argparse.BooleanOptionalAction,
+                        default=saved["aruco_auto_tag_size"],
+                        help="Measure tag sizes on the tuning frames and set the sweep's max perimeter from the "
+                             "largest tag (+10%%), instead of --aruco-sweep-max-perimeter.")
     parser.add_argument(
         "--aruco-sweep-min-perimeter",
         type=float,
@@ -402,6 +420,7 @@ def build_config(args):
         "fps_override": getattr(args, 'fps_override', None),
         "enable_aruco": not args.no_aruco,
         "aruco_detection_workers": args.aruco_detection_workers,
+        "aruco_full_frame": bool(getattr(args, 'aruco_full_frame', False)),
         "aruco_dictionary": args.aruco_dictionary,
         "aruco_dictionary_mode": "single",
         "tag_list_path": str(args.tag_map.expanduser()) if args.tag_map else None,
@@ -418,6 +437,8 @@ def build_config(args):
             "bank_size": args.aruco_bank_size,
             "expected_tags": args.expected_tags if args.expected_tags > 0 else None,
             "sweep_overrides": build_aruco_sweep_overrides(args),
+            "tuning_scope": getattr(args, "aruco_tune_per", "video"),
+            "auto_tag_size": bool(getattr(args, "aruco_auto_tag_size", False)),
         },
         "output_folder": str(output_folder),
         "resume_completed_videos": args.resume,

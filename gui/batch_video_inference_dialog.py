@@ -494,7 +494,7 @@ class BatchVideoInferenceConfigDialog(QDialog):
         )
         aruco_form.addRow("Detection workers:", self.aruco_detection_workers_spin)
 
-        self.aruco_optimize_check = QCheckBox("Optimize parameter bank before each video")
+        self.aruco_optimize_check = QCheckBox("Optimize parameter bank before tracking")
         self.aruco_optimize_check.setChecked(False)
         self.aruco_optimize_check.setToolTip(
             "Sample frames from each video, sweep ArUco detector parameters, and use a compact parameter bank during tracking."
@@ -510,7 +510,28 @@ class BatchVideoInferenceConfigDialog(QDialog):
         self.aruco_sample_frames_spin = QSpinBox()
         self.aruco_sample_frames_spin.setRange(1, 500)
         self.aruco_sample_frames_spin.setValue(12)
+        self.aruco_sample_frames_spin.setToolTip(
+            "Frames to tune on, spread through each video (or across a folder's videos when tuning "
+            "once per folder). Frames whose brightness is off the video's typical level, such as "
+            "while the exposure settles at the start of a recording, are left out."
+        )
         aruco_form.addRow("Sample frames/video:", self.aruco_sample_frames_spin)
+
+        self.aruco_tuning_scope_combo = QComboBox()
+        self.aruco_tuning_scope_combo.addItem("Each video", "video")
+        self.aruco_tuning_scope_combo.addItem("Each folder (e.g. a colony-day)", "folder")
+        self.aruco_tuning_scope_combo.setToolTip(
+            "Each folder: tune one parameter bank per folder of videos, on frames spread across all of "
+            "that folder's videos in this batch, and use it for every video in the folder."
+        )
+        aruco_form.addRow("Tune once for:", self.aruco_tuning_scope_combo)
+
+        self.aruco_auto_tag_size_check = QCheckBox("Measure tag size from the tuning frames")
+        self.aruco_auto_tag_size_check.setToolTip(
+            "Find tags with no size limit on the tuning frames and set the max perimeter from the "
+            "largest one (+10%). Sweep max perimeter is used only if fewer than 10 tags are found."
+        )
+        aruco_form.addRow("", self.aruco_auto_tag_size_check)
 
         self.aruco_max_combinations_spin = QSpinBox()
         self.aruco_max_combinations_spin.setRange(1, 10000)
@@ -858,6 +879,9 @@ class BatchVideoInferenceConfigDialog(QDialog):
         self.aruco_optimize_check.setChecked(self._setting_bool("aruco/optimize", False))
         self._set_combo_text(self.aruco_profile_combo, self._setting_text("aruco/profile", self.aruco_profile_combo.currentText()))
         self.aruco_sample_frames_spin.setValue(self._setting_int("aruco/sample_frames", 12))
+        scope_index = self.aruco_tuning_scope_combo.findData(self._setting_text("aruco/tuning_scope", "video"))
+        self.aruco_tuning_scope_combo.setCurrentIndex(max(0, scope_index))
+        self.aruco_auto_tag_size_check.setChecked(self._setting_bool("aruco/auto_tag_size", False))
         self.aruco_max_combinations_spin.setValue(self._setting_int("aruco/max_combinations", 750))
         self.aruco_workers_spin.setValue(self._setting_int("aruco/workers", self.aruco_workers_spin.value()))
         self.aruco_detection_workers_spin.setValue(self._setting_int("aruco/detection_workers", self.aruco_detection_workers_spin.value()))
@@ -929,6 +953,8 @@ class BatchVideoInferenceConfigDialog(QDialog):
         self.settings.setValue("aruco/optimize", self.aruco_optimize_check.isChecked())
         self.settings.setValue("aruco/profile", self.aruco_profile_combo.currentText())
         self.settings.setValue("aruco/sample_frames", self.aruco_sample_frames_spin.value())
+        self.settings.setValue("aruco/tuning_scope", self.aruco_tuning_scope_combo.currentData())
+        self.settings.setValue("aruco/auto_tag_size", self.aruco_auto_tag_size_check.isChecked())
         self.settings.setValue("aruco/max_combinations", self.aruco_max_combinations_spin.value())
         self.settings.setValue("aruco/workers", self.aruco_workers_spin.value())
         self.settings.setValue("aruco/detection_workers", self.aruco_detection_workers_spin.value())
@@ -1008,6 +1034,8 @@ class BatchVideoInferenceConfigDialog(QDialog):
         optimize_controls = [
             self.aruco_profile_combo,
             self.aruco_sample_frames_spin,
+            self.aruco_tuning_scope_combo,
+            self.aruco_auto_tag_size_check,
             self.aruco_max_combinations_spin,
             self.aruco_workers_spin,
             self.aruco_bank_size_spin,
@@ -1060,6 +1088,7 @@ class BatchVideoInferenceConfigDialog(QDialog):
                 self.aruco_sweep_min_perimeter_edit.setText(f"{lower:.6f}")
                 self.aruco_sweep_max_perimeter_edit.setText(f"{upper:.6f}")
                 self.aruco_optimize_check.setChecked(True)
+                self.aruco_auto_tag_size_check.setChecked(False)  # measured bounds replace the automatic size
         finally:
             dialog.reader.close()
             dialog.deleteLater()
@@ -1513,6 +1542,8 @@ class BatchVideoInferenceConfigDialog(QDialog):
                 'bank_size': self.aruco_bank_size_spin.value(),
                 'expected_tags': expected_tags,
                 'sweep_overrides': aruco_sweep_overrides,
+                'tuning_scope': self.aruco_tuning_scope_combo.currentData(),
+                'auto_tag_size': self.aruco_auto_tag_size_check.isChecked(),
             },
             'output_folder': str(output_folder),
             'resume_completed_videos': self.resume_completed_check.isChecked(),

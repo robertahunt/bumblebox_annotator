@@ -87,7 +87,7 @@ its original behavior, using only the selected instance's outline.
 See [importing between projects](docs/project_import.md) to copy selected frames and annotations, including converting frame-specific hive masks into an editable video-wide mask.
 Import previews disclose scope/meaning conflicts. **Project > Imported Frame Review...** opens the review queue; correct each affected frame and check **Imported labels reviewed for this frame** before training/export.
 
-See [ArUco tag size measurement](docs/aruco_tag_measurement.md) to measure minimum and maximum tag sizes before batch optimization.
+See [ArUco tag size measurement](docs/aruco_tag_measurement.md) to measure minimum and maximum tag sizes before batch optimization, or to have each tuning run measure the largest tag itself. The same page covers which frames tuning uses and tuning once per folder (for example once per colony-day) instead of once per video. Tuning takes about the same time whatever the video's length (45–90 s on a 32-thread Linux computer), so for short recordings it is a large share: for the 2021 ones of 75 frames it added 30–75% to each video's time.
 
 Batch ArUco **Detection workers** runs the parameter bank concurrently within each
 frame (default ceiling: 8). In `batch_video_inference_cli.py`, use
@@ -99,6 +99,18 @@ RAM. All parameter sets and their merge order are preserved; changing this optio
 does not invalidate completed results for resume. Stop finishes the current
 frame, then cleans up the workers. OpenCV's global threading and training settings
 are not changed; interactive annotation detection remains serial.
+
+Batch inference looks for tags only around each detected bee, since only a tag
+centred in a bee's box can be assigned to it. Each parameter set searches the box
+plus a margin worked out from that set's largest tag size and threshold window,
+keeps the tags centred in the box, and refines their corners on the full frame.
+That gives the same tags and corners as searching the whole frame: on 112 frames
+of a Raspberry Pi recording there were no differences, and the tag search took
+0.11 s a frame instead of 0.90 s (32-thread Linux computer). Only the "daily"
+optimization profile caps tag size. With another profile, or without
+optimization, tags can be any size, and the whole frame is searched as before.
+`--aruco-full-frame` searches the whole frame anyway; resume treats the two as the
+same configuration.
 
 See [batch hive masks and exports](docs/hive_exports.md) for the difference between video overlays, per-video summaries, and temporal hive priors.
 

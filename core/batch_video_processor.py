@@ -28,6 +28,30 @@ from core.temporal_hive_visualization import TemporalHiveOverlayWriter, resolve_
 from utils.validation_metrics import distance_between_masks, mask_to_polygons_string
 
 
+def mask_pixels_and_centroid(mask: np.ndarray) -> Tuple[int, Optional[Tuple[float, float]]]:
+    """Number of pixels where mask > 0 and their mean (x, y); (0, None) for an empty mask.
+
+    Same numbers as np.argwhere(mask > 0).mean(axis=0): both divide exact integer sums.
+    Reading a full-frame mask that way takes ~18 ms; here only OpenCV's bounding-box scan
+    reads the whole mask, and moments are taken inside the box (<1 ms).
+    """
+    if mask.dtype == np.uint8:
+        binary = mask
+    elif mask.dtype == np.bool_:
+        binary = mask.view(np.uint8)
+    else:
+        binary = (mask > 0).astype(np.uint8)
+    binary = np.ascontiguousarray(binary)
+    x, y, w, h = cv2.boundingRect(binary)
+    if w == 0 or h == 0:
+        return 0, None
+    moments = cv2.moments(binary[y:y + h, x:x + w], binaryImage=True)
+    count = moments['m00']
+    # Shift the box-local sums to frame coordinates before dividing, as numpy's mean does.
+    centroid = (float((moments['m10'] + x * count) / count), float((moments['m01'] + y * count) / count))
+    return int(count), centroid
+
+
 @dataclass
 class BeeDetectionData:
     """Data for one bee detection in one frame"""
@@ -208,7 +232,8 @@ class BatchVideoProcessor:
                  brood_context_id=None,
                  polygon_epsilon: float = 2.0,
                  fps_override: Optional[float] = None,
-                 aruco_detection_workers: int = 8):
+                 aruco_detection_workers: int = 8,
+                 aruco_search_bee_crops: bool = True):
         """
         Args:
             video_path: Path to video file
@@ -259,6 +284,9 @@ class BatchVideoProcessor:
             polygon_epsilon: Contour simplification percentage for CSV polygons
             fps_override: Measured source FPS for timing and playback, without resampling.
             aruco_detection_workers: Maximum concurrent ArUco detector calls per frame.
+            aruco_search_bee_crops: Search for tags only around each bee's box rather than the
+                whole frame. Finds the same tags, several times faster once the parameter bank
+                caps tag size (the "daily" profile does); False searches the whole frame.
         """
         self.fps_override = float(fps_override) if fps_override is not None else None
         if self.fps_override is not None and (not np.isfinite(self.fps_override) or self.fps_override <= 0):
@@ -356,8 +384,11 @@ class BatchVideoProcessor:
                 debug=False,  # Disabled for performance (detect_aruco_in_bee_instances is much faster)
                 debug_folder=None,
                 detection_workers=aruco_detection_workers,
+                search_bee_crops=aruco_search_bee_crops,
             )
-        
+        # Pixel count and centroid per mask, computed once per frame (see _mask_stats).
+        self._mask_stats_cache: Dict[int, Tuple[np.ndarray, Tuple[int, Optional[Tuple[float, float]]]]] = {}
+
         # Data storage
         self.bee_detections: List[BeeDetectionData] = []
         self.bee_interactions: List[BeeInteractionData] = []
@@ -692,6 +723,7 @@ class BatchVideoProcessor:
         """Process a single frame"""
         frame_start = time.perf_counter()
         frame_timings = {}
+        self._mask_stats_cache.clear()  # don't keep the previous frame's masks alive
 
         # 1. Run chamber detection (YOLO) and establish left-to-right ordering
         t0 = time.perf_counter()
@@ -1532,10 +1564,10 @@ class BatchVideoProcessor:
 
     def _mask_centroid(self, mask: Optional[np.ndarray], bbox=None) -> Tuple[float, float]:
         """Return mask centroid, falling back to bbox center when needed."""
-        if mask is not None and np.any(mask > 0):
-            coords = np.argwhere(mask > 0)
-            centroid_y, centroid_x = coords.mean(axis=0)
-            return (float(centroid_x), float(centroid_y))
+        if mask is not None:
+            _, centroid = mask_pixels_and_centroid(mask)
+            if centroid is not None:
+                return centroid
 
         if bbox is not None:
             x1, y1, x2, y2 = [float(v) for v in bbox]
@@ -2006,7 +2038,7 @@ class BatchVideoProcessor:
         """Return true segmentation area when the bee model is segmentation-based."""
         if self.bee_model_type != 'segmentation' or bee.mask is None:
             return None
-        return int(np.sum(bee.mask > 0))
+        return self._mask_stats(bee.mask)[0]
 
     def _pollen_overlap_metrics(
         self,
@@ -2244,18 +2276,15 @@ class BatchVideoProcessor:
             # Convert bbox to [x, y, w, h] format
             x1, y1, x2, y2 = det.bbox
             bbox = [x1, y1, x2 - x1, y2 - y1]
-            
-            # Convert mask from 0/255 to 0/1 format if needed
-            mask = det.mask
-            if mask.max() > 1:
-                mask = (mask > 127).astype(np.uint8)
-            
+
+            # Tags are matched by box; the matcher reads the mask only as mask > 0 for its debug
+            # message, so the 0/255 mask goes in as is (converting it cost ~6 ms per bee).
             annotations.append({
                 'instance_id': det.instance_id,
                 'mask_id': det.instance_id,
                 'category': 'bee',
                 'bbox': bbox,
-                'mask': mask
+                'mask': det.mask
             })
         
         if not annotations:
@@ -2267,6 +2296,10 @@ class BatchVideoProcessor:
             annotations=annotations,
             reject_multiple=True  # Reject bees with multiple ArUco codes
         )
+        # Apply the identity rules (and record observations) in the frame's bee order, not in the
+        # order tags happened to be found, which differs between whole-frame and bee-crop search.
+        bee_order = {annotation['instance_id']: index for index, annotation in enumerate(annotations)}
+        detections = dict(sorted(detections.items(), key=lambda item: bee_order.get(item[0], len(bee_order))))
         frame_summary['matched'] = len(detections)
         
         # Build reverse mapping: aruco_code -> list of instance_ids in this frame
@@ -2565,14 +2598,26 @@ class BatchVideoProcessor:
         
         self._log_verbose(f"    Merged bee {source_id} → {target_id} (ArUco {aruco_code})")
     
+    def _mask_stats(self, mask: np.ndarray) -> Tuple[int, Optional[Tuple[float, float]]]:
+        """mask_pixels_and_centroid, remembered within the current frame.
+
+        Each bee mask is measured several times per frame (chamber assignment, recording, mask
+        area). Entries keep their mask alive, so _process_frame clears them every frame.
+        """
+        cached = self._mask_stats_cache.get(id(mask))
+        if cached is not None and cached[0] is mask:
+            return cached[1]
+        stats = mask_pixels_and_centroid(mask)
+        self._mask_stats_cache[id(mask)] = (mask, stats)
+        return stats
+
     def _get_centroid(self, bbox, mask) -> Tuple[float, float]:
         """Get centroid from bbox or mask"""
         if mask is not None:
-            coords = np.argwhere(mask > 0)
-            if len(coords) > 0:
-                y, x = coords.mean(axis=0)
-                return (float(x), float(y))
-        
+            _, centroid = self._mask_stats(mask)
+            if centroid is not None:
+                return centroid
+
         # Fall back to bbox centroid
         x1, y1, x2, y2 = bbox
         return ((x1 + x2) / 2, (y1 + y2) / 2)

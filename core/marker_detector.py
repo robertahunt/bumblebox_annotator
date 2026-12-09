@@ -73,6 +73,7 @@ class MarkerDetector:
         debug: bool = False,
         debug_folder: Optional[str] = None,
         detection_workers: int = 1,
+        search_bee_crops: bool = False,
     ):
         """
         Initialize marker detector.
@@ -86,7 +87,12 @@ class MarkerDetector:
             enable_aruco: Enable ArUco marker detection
             enable_qr: Enable QR code detection
             detection_workers: Maximum concurrent full-frame ArUco detector calls.
+            search_bee_crops: In detect_aruco_in_bee_instances, search only around each bee's
+                box instead of the whole frame. Finds the same markers as a full-frame search
+                (see _bee_crop_padding); falls back to the full frame when crops would not be
+                smaller.
         """
+        self.search_bee_crops = bool(search_bee_crops)
         self.min_confidence = min_confidence
         self.enable_aruco = enable_aruco
         self.enable_qr = enable_qr
@@ -183,6 +189,9 @@ class MarkerDetector:
 
     @property
     def effective_detection_workers(self) -> int:
+        return self._worker_count(len(self._aruco_jobs()))
+
+    def _worker_count(self, job_count: int) -> int:
         jobs = self._aruco_jobs()
         # Repeated dictionary names can refer to the same native detector.
         if len({id(entry['detector']) for _, entry in jobs}) != len(jobs):
@@ -192,7 +201,7 @@ class MarkerDetector:
         except (AttributeError, OSError):
             cpu_count = os.cpu_count() or 1
         native_threads = max(1, cv2.getNumThreads())
-        return max(1, min(self.detection_workers, len(jobs), cpu_count // native_threads))
+        return max(1, min(self.detection_workers, job_count, cpu_count // native_threads))
 
     @staticmethod
     def _detect_aruco_job(job, image):
@@ -218,7 +227,149 @@ class MarkerDetector:
                 # Native calls cannot be interrupted. Finish them before returning or
                 # raising, and never leave workers alive for a subsequent training run.
                 executor.shutdown(wait=True, cancel_futures=True)
-    
+
+    @staticmethod
+    def _bee_crop_padding(detector_params, frame_max: int) -> int:
+        """Pixels around a bee box that detecting a marker centred in that box can depend on.
+
+        ArUco detection is local, so a crop finds the same markers as the full frame as long
+        as every pixel the detection reads is far enough from the crop's edge to be
+        thresholded the same way. From a marker's centre, that reach is the sum of:
+          - the marker's extent: a contour of P pixels, the most the perimeter cap allows,
+            reaches at most P/4 from its centre at any rotation;
+          - nearby candidates that can be grouped with it (minMarkerDistanceRate * P);
+          - half the largest adaptive-threshold window, which sets each pixel's threshold;
+          - the border margin and two pixels of rounding.
+        With an uncapped perimeter (the default rate of 4.0) this is larger than the frame.
+        """
+        p = detector_params
+        max_perimeter = int(p.maxMarkerPerimeterRate * frame_max)
+        step = max(1, int(p.adaptiveThreshWinSizeStep))
+        win_min = int(p.adaptiveThreshWinSizeMin)
+        largest_window = win_min + max(0, (int(p.adaptiveThreshWinSizeMax) - win_min) // step) * step
+        largest_window += 1 - largest_window % 2  # OpenCV rounds even windows up
+        nearby = max(float(p.minMarkerDistanceRate) * max_perimeter, float(p.cornerRefinementWinSize))
+        reach = max_perimeter / 4.0 + nearby + largest_window // 2 + int(p.minDistanceToBorder) + 2
+        return int(np.ceil(reach))
+
+    @staticmethod
+    def _refine_corners_subpix(grey, corners, params, marker_size: int):
+        """OpenCV's CORNER_REFINE_SUBPIX step for one marker (ArucoDetector without Aruco3).
+
+        The window is relativeCornerRefinmentWinSize times the average module size, capped at
+        cornerRefinementWinSize, computed in float32 as OpenCV does.
+        """
+        quad = corners.reshape(4, 2).astype(np.float32)
+        perimeter = np.float32(0.0)
+        for index in range(4):
+            dx, dy = quad[index] - quad[(index + 1) % 4]
+            perimeter = np.float32(perimeter + np.sqrt(np.float32(dx * dx + dy * dy)))
+        module_size = perimeter / np.float32(4 * (marker_size + 2 * int(params.markerBorderBits)))
+        window = int(round(float(np.float32(params.relativeCornerRefinmentWinSize) * module_size)))
+        window = min(max(1, window), int(params.cornerRefinementWinSize))
+        criteria = (cv2.TERM_CRITERIA_MAX_ITER | cv2.TERM_CRITERIA_EPS,
+                    int(params.cornerRefinementMaxIterations), float(params.cornerRefinementMinAccuracy))
+        refined = cv2.cornerSubPix(grey, quad.reshape(4, 1, 2).copy(), (window, window), (-1, -1), criteria)
+        return refined.reshape(1, 4, 2)
+
+    def _detect_aruco_bank_in_boxes(self, image, boxes):
+        """Run the bank only around bee boxes ([x, y, w, h]); same return shape as _detect_aruco_bank.
+
+        Each crop keeps only markers centred inside its own box: those are found exactly as in
+        the full frame (see _bee_crop_padding), and they are the only ones the bee matcher can
+        use. Markers near a crop's edge belong to a neighbour and may be thresholded
+        differently there, so they are left to that neighbour's crop. A parameter set whose
+        crops would add up to at least the whole frame runs on the full frame instead.
+
+        Subpixel corner refinement runs on the full frame, not in the crop: on blurry tags,
+        where it lands depends on the size of the corner's coordinates (float32 rounding over
+        its iterations), so refining at crop coordinates can end up to ~2 px from the
+        full-frame result. Other refinement methods still run in the crop.
+        """
+        grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+        height, width = grey.shape[:2]
+        frame_max = max(height, width)
+        bank_jobs = self._aruco_jobs()
+        # (bank job index, detector, frame or crop, x offset, y offset, own box or None,
+        #  params to refine with on the full frame or None, dictionary marker size)
+        jobs = []
+        for job_index, (dict_name, entry) in enumerate(bank_jobs):
+            full_params = self._create_detector_params(entry['params'])
+            pad = self._bee_crop_padding(full_params, frame_max)
+            crops = []
+            for box in boxes:
+                x, y, w, h = (float(v) for v in box)
+                x0, y0 = max(0, int(np.floor(x - pad))), max(0, int(np.floor(y - pad)))
+                x1, y1 = min(width, int(np.ceil(x + w + pad))), min(height, int(np.ceil(y + h + pad)))
+                if x1 > x0 and y1 > y0:
+                    crops.append((x0, y0, x1, y1, (x, y, w, h)))
+            if sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1, _ in crops) >= width * height:
+                jobs.append((job_index, entry['detector'], grey, 0, 0, None, None, None))
+                continue
+            # Perimeter limits are rates of the image's longest side: carry the full frame's
+            # integer pixel limits over to each crop exactly.
+            min_pixels = int(full_params.minMarkerPerimeterRate * frame_max)
+            max_pixels = int(full_params.maxMarkerPerimeterRate * frame_max)
+            refine = None
+            if full_params.cornerRefinementMethod == cv2.aruco.CORNER_REFINE_SUBPIX:
+                refine = full_params
+            dictionary = cv2.aruco.getPredefinedDictionary(self.ARUCO_DICTS[dict_name])
+            for x0, y0, x1, y1, own_box in crops:
+                crop_max = max(x1 - x0, y1 - y0)
+                crop_params = self._create_detector_params(entry['params'])
+                crop_params.minMarkerPerimeterRate = (min_pixels + 0.5) / crop_max
+                crop_params.maxMarkerPerimeterRate = (max_pixels + 0.5) / crop_max
+                if refine is not None:
+                    crop_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_NONE
+                detector = cv2.aruco.ArucoDetector(dictionary, crop_params)
+                jobs.append((job_index, detector, grey[y0:y1, x0:x1], x0, y0, own_box,
+                             refine, dictionary.markerSize))
+
+        def run(job):
+            job_index, detector, region, x_offset, y_offset, own_box, refine, marker_size = job
+            corners, ids, _ = detector.detectMarkers(region)
+            if ids is None or len(ids) == 0:
+                return job_index, []
+            found = []
+            offset = np.array([x_offset, y_offset], dtype=np.float32)
+            for marker_corners, marker_id in zip(corners, ids.reshape(-1)):
+                shifted = (marker_corners + offset).astype(np.float32)
+                if refine is not None:
+                    shifted = self._refine_corners_subpix(grey, shifted, refine, marker_size)
+                if own_box is not None:
+                    cx, cy = shifted[0].mean(axis=0)  # as the bee matcher computes it
+                    x, y, w, h = own_box
+                    if not (x <= cx <= x + w and y <= cy <= y + h):
+                        continue
+                found.append((shifted, int(marker_id)))
+            return job_index, found
+
+        with self._aruco_lock:
+            workers = self._worker_count(len(jobs))
+            if workers == 1:
+                results = [run(job) for job in jobs]
+            else:
+                executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='aruco-crop')
+                try:
+                    futures = [executor.submit(run, job) for job in jobs]
+                    # Keep bank and box order regardless of completion order.
+                    results = [future.result() for future in futures]
+                finally:
+                    executor.shutdown(wait=True, cancel_futures=True)
+
+        per_job = [[] for _ in bank_jobs]
+        for job_index, found in results:
+            per_job[job_index].extend(found)
+        output = []
+        for (dict_name, entry), found in zip(bank_jobs, per_job):
+            if found:
+                corners = tuple(marker_corners for marker_corners, _ in found)
+                ids = np.array([[marker_id] for _, marker_id in found], dtype=np.int32)
+            else:
+                corners, ids = (), None
+            output.append((dict_name, entry, corners, ids))
+        return output
+
     def set_debug_folder(self, folder_path: str):
         """Set or update the debug folder path
         
@@ -595,7 +746,8 @@ class MarkerDetector:
         reject_multiple: bool = True
     ) -> Dict[int, MarkerDetection]:
         """
-        Detect ArUco markers on full image, then match to bee instances.
+        Detect ArUco markers on the full image (or only around each bee's box when
+        search_bee_crops is set), then match them to bee instances by box.
         Rejects instances with multiple ArUco codes detected.
         
         Args:
@@ -668,8 +820,15 @@ class MarkerDetector:
             print(f"[MarkerDetector] Will try: {dicts_to_try}")
 
         aruco_image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-        
-        for dict_name, detector_entry, corners, ids in self._detect_aruco_bank(aruco_image):
+        if self.search_bee_crops:
+            # Only markers centred in a bee box can be matched below, so search only there.
+            bank_results = self._detect_aruco_bank_in_boxes(
+                aruco_image, [bee_ann['bbox'] for bee_ann in bee_annotations]
+            )
+        else:
+            bank_results = self._detect_aruco_bank(aruco_image)
+
+        for dict_name, detector_entry, corners, ids in bank_results:
             if ids is not None and len(ids) > 0:
                 if self.debug:
                     label = detector_entry.get('label', '')

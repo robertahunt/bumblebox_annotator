@@ -300,6 +300,7 @@ class BatchVideoInferenceWorker(QThread):
             'temporal_hive_checkpointing',
             'temporal_hive_checkpoint_path',
             'aruco_detection_workers',
+            'aruco_full_frame',  # same tags either way; only speed differs
         }
         if ignore_visualization:
             ignored_keys.update(self.VISUALIZATION_SIGNATURE_KEYS)
@@ -322,6 +323,14 @@ class BatchVideoInferenceWorker(QThread):
         # Before this option existed, all temporal scores used the past-only map.
         if config_items.get('temporal_hive_scoring') == 'prior':
             config_items.pop('temporal_hive_scoring')
+        # Tuning per video with the configured tag size was the only behaviour before these options.
+        if isinstance(config_items.get('aruco_optimization'), dict):
+            optimization = dict(config_items['aruco_optimization'])
+            if optimization.get('tuning_scope', 'video') == 'video':
+                optimization.pop('tuning_scope', None)
+            if not optimization.get('auto_tag_size'):
+                optimization.pop('auto_tag_size', None)
+            config_items['aruco_optimization'] = optimization
 
         def normalize(value):
             if isinstance(value, Path):
@@ -500,7 +509,10 @@ class BatchVideoInferenceWorker(QThread):
             # Discover video files
             self.status_updated.emit("Discovering videos...")
             video_files = self._discover_videos()
-            
+            # Tuning once per folder samples across all of the folder's videos in this batch.
+            self._batch_video_files = list(video_files)
+            self._folder_aruco_banks = {}
+
             if not video_files:
                 self.log_message.emit("❌ No video files found!")
                 self.log_message.emit(f"  Looking in: {self.config['video_source']}")
@@ -1422,13 +1434,47 @@ class BatchVideoInferenceWorker(QThread):
         if excluded_tag_ids:
             self._log_verbose(f"  ArUco excluded tags: {excluded_tag_ids}")
 
+        fixed_bank = self.config.get('aruco_params_bank')
+        if fixed_bank:
+            # A bank tuned beforehand (e.g. one per colony for a long run): no tuning here.
+            runtime_config['aruco_params_bank'] = [dict(params) for params in fixed_bank]
+            self.log_message.emit(
+                f"  Using the given ArUco parameter bank ({len(fixed_bank)} set(s)); no tuning for this video"
+            )
+            return runtime_config
+
         if not opt_cfg.get('enabled', False):
             if self.config.get('aruco_dictionary_mode', 'auto_4x4') == 'auto_4x4':
                 runtime_config['aruco_dicts'] = None
             return runtime_config
 
-        self.status_updated.emit(f"Optimizing ArUco parameters {video_idx}/{total_videos}: {video_path.name}")
-        self.log_message.emit(f"  Optimizing ArUco parameter bank for {video_path.name}...")
+        per_folder = opt_cfg.get('tuning_scope', 'video') == 'folder'
+        tuning_videos, run_name, folder_key = None, None, None
+        if per_folder:
+            folder = video_path.parent.resolve()
+            folder_key = (str(folder), tuple(sorted(allowed_tag_ids or ())), tuple(sorted(excluded_tag_ids or ())))
+            cached = getattr(self, '_folder_aruco_banks', {}).get(folder_key)
+            if cached is not None:
+                runtime_config['aruco_params_bank'] = cached['bank']
+                self.log_message.emit(
+                    f"  Using the ArUco parameter bank tuned for folder {folder.name} "
+                    f"({len(cached['bank'])} set(s); summary: {cached['summary']})"
+                )
+                return runtime_config
+            batch_videos = getattr(self, '_batch_video_files', None) or [video_path]
+            tuning_videos = [path for path in batch_videos if Path(path).parent.resolve() == folder] or [video_path]
+            digest = hashlib.sha1(str(folder).encode('utf-8')).hexdigest()[:8]
+            run_name = f"folder_{folder.name}_{digest}"
+
+        if per_folder:
+            self.status_updated.emit(f"Optimizing ArUco parameters for folder {video_path.parent.name}")
+            self.log_message.emit(
+                f"  Optimizing one ArUco parameter bank for folder {video_path.parent.name} "
+                f"({len(tuning_videos)} video(s) in this batch)..."
+            )
+        else:
+            self.status_updated.emit(f"Optimizing ArUco parameters {video_idx}/{total_videos}: {video_path.name}")
+            self.log_message.emit(f"  Optimizing ArUco parameter bank for {video_path.name}...")
 
         def progress(done: int, total: int, latest: Dict):
             self.log_message.emit(
@@ -1456,10 +1502,18 @@ class BatchVideoInferenceWorker(QThread):
             workers=int(opt_cfg.get('workers', 1)),
             progress_callback=progress,
             stop_requested=lambda: self.should_stop,
+            tuning_videos=tuning_videos,
+            run_name=run_name,
+            auto_tag_size=bool(opt_cfg.get('auto_tag_size', False)),
+            log_callback=self.log_message.emit,
         )
         optimization_elapsed = time.perf_counter() - optimization_start
 
         runtime_config['aruco_params_bank'] = result.parameter_bank
+        if per_folder:
+            self._folder_aruco_banks = getattr(self, '_folder_aruco_banks', {})
+            self._folder_aruco_banks[folder_key] = {
+                'bank': result.parameter_bank, 'summary': result.summary_json_path}
         runtime_config['optimization_elapsed_seconds'] = optimization_elapsed
         self.log_message.emit(
             f"  ✓ Selected {len(result.parameter_bank)} ArUco parameter set(s); "
@@ -1728,6 +1782,7 @@ class BatchVideoInferenceWorker(QThread):
             aruco_dicts=aruco_runtime_config.get('aruco_dicts'),
             aruco_params_bank=aruco_runtime_config.get('aruco_params_bank'),
             aruco_detection_workers=self.config.get('aruco_detection_workers', 8),
+            aruco_search_bee_crops=not self.config.get('aruco_full_frame', False),
             allowed_tag_ids=aruco_runtime_config.get('allowed_tag_ids'),
             excluded_tag_ids=aruco_runtime_config.get('excluded_tag_ids'),
             temporal_hive_prior=self.temporal_hive_prior,
