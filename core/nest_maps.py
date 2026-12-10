@@ -84,6 +84,18 @@ EJECTED_LARVAE_LABELS = (
 EJECTED_LARVAE_BGR = dict(zip(EJECTED_LARVAE_LABELS, ((255, 255, 0), (0, 230, 255), (128, 0, 255))))
 ANNOTATED_COLORS_BGR.update(EJECTED_LARVAE_BGR)
 
+# The most likely position of each temperature probe's tip, one point per probe (owner's request, 2026-12-10): a single
+# point to measure distances from, where the rectangle gives only the probe's outline. Named without "temp probe", the
+# phrase the 2021 analysis scripts use to find the probe rectangles, so a tip is never taken for a third probe.
+PROBE_TIP_RECTANGLE = {
+    'left probe tip (point)': 'left temp probe (rectangle)',
+    'right probe tip (point)': 'right temp probe (rectangle)',
+}
+PROBE_TIP_LABELS = tuple(PROBE_TIP_RECTANGLE)
+# Each tip is drawn in its rectangle's colour, on screen and in the annotated image.
+PROBE_TIP_BGR = {tip: ANNOTATED_COLORS_BGR[rectangle] for tip, rectangle in PROBE_TIP_RECTANGLE.items()}
+ANNOTATED_COLORS_BGR.update(PROBE_TIP_BGR)
+
 # Shape types LabelMe can draw, in its menu order.
 SHAPE_TYPES = ('polygon', 'rectangle', 'circle', 'line', 'point', 'linestrip')
 # The fewest points each shape needs.
@@ -269,6 +281,11 @@ def labels_for(folder):
 def is_ejected_larvae_label(label):
     """True for a label of ejected larvae, such as "Ejected larvae 1, start of cooling (points)"."""
     return str(label).strip().lower().startswith('ejected')
+
+
+def is_probe_tip_label(label):
+    """True for the point marking a temperature probe's tip, such as "left probe tip (point)"."""
+    return str(label).strip() in PROBE_TIP_RECTANGLE
 
 
 def shape_type_for_label(label):

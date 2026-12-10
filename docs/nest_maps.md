@@ -396,6 +396,30 @@ not named after a colony. In Python, `pandas.read_csv` reads it, and
   until it is saved here or **Write CSVs for Every Labelled Image...** is run.
 - Its previous version is kept in `.nest_map_history/`, like the CSVs.
 
+## Probe tips
+
+Each temperature probe's tip can be marked as one point, the most likely position of the
+tip, so that distances can be measured from a single point instead of the probe's
+rectangle (added 2026-12-10). The `2021_vosnesenskii` labelmerc has two point labels,
+listed after the rectangles:
+
+| Label | Its rectangle | Colour |
+| --- | --- | --- |
+| `left probe tip (point)` | `left temp probe (rectangle)` (probe 0) | the left rectangle's |
+| `right probe tip (point)` | `right temp probe (rectangle)` (probe 1) | the right rectangle's |
+
+- With the point tool (P), click once where the tip most likely is, with the label of
+  that side. One tip per probe.
+- Each tip is drawn in its rectangle's colour, on screen and in the annotated image (where
+  left is red and right orange), so a tip and its rectangle read as one probe.
+- They are saved in the `.json` and kept in the `.csv` as point rows, and carried onto
+  the next day's map with the rectangles.
+- The names leave out "temp probe", the phrase the 2021 analysis scripts use to find
+  the probe rectangles, so a tip is never taken for a third probe; and "larva", which
+  the analysis reads as larvae. `core.nest_maps.is_probe_tip_label` recognises them.
+- The labelmerc as it was before they were added is kept in
+  `Composite Nest Images/.nest_map_history/`.
+
 ## The brood map in the main annotator
 
 To draw or check a hive mask against the brood map, the main annotator can outline the map

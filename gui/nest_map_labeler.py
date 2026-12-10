@@ -34,7 +34,7 @@ from core.nest_maps import (SHAPE_TYPES, LabelSet, Saver, file_status, find_nest
                             labels_for, list_nest_images, neighbours, new_map_data, new_shape, read_labels_file,
                             read_nest_map, seeded_map_data, shape_type_for_label, shapes_signature,
                             write_folder_csvs)
-from core.nest_maps import EJECTED_LARVAE_BGR, colony_of, composite_part, part_composite
+from core.nest_maps import EJECTED_LARVAE_BGR, PROBE_TIP_RECTANGLE, colony_of, composite_part, part_composite
 from core.ejected_larvae import SEEN_KEY, TABLE_NAME, seen_details, seen_text
 from core.nest_composites import PART_LABELS, PARTS, part_frames
 from core.nest_videos import (RECORDING_FPS, DayFolders, Recording, composite_frame, day_frames, day_name,
@@ -1312,6 +1312,8 @@ class NestMapLabeler(QMainWindow):
         if label not in self.colors and label in EJECTED_LARVAE_BGR:  # fixed, as in the annotated image
             blue, green, red = EJECTED_LARVAE_BGR[label]
             self.colors[label] = QColor(red, green, blue)
+        if label not in self.colors and label in PROBE_TIP_RECTANGLE:  # a probe's tip in its rectangle's colour
+            self.colors[label] = self.color_for(PROBE_TIP_RECTANGLE[label])
         if label not in self.colors:
             labels = self.label_set.labels
             index = labels.index(label) if label in labels else len(labels) + len(

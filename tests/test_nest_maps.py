@@ -17,8 +17,9 @@ from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 import gui.nest_map_labeler as labeler
 from core.ejected_larvae import parse_seen, seen_details, seen_text
 from core.ejected_larvae import table_path as ejected_table_path
-from core.nest_maps import (EJECTED_LARVAE_BGR, EJECTED_LARVAE_LABELS, HISTORY_DIR, Saver, annotated_path, colony_of,
-                            csv_path, csv_text, file_status, is_ejected_larvae_label, json_path, labels_for,
+from core.nest_maps import (EJECTED_LARVAE_BGR, EJECTED_LARVAE_LABELS, HISTORY_DIR, PROBE_TIP_BGR, PROBE_TIP_LABELS, Saver,
+                            annotated_path, colony_of, csv_path, csv_text, file_status, is_ejected_larvae_label,
+                            is_probe_tip_label, json_path, labels_for,
                             list_nest_images, neighbours, new_map_data, read_nest_map, render_annotated,
                             seeded_map_data, shape_type_for_label)
 
@@ -373,6 +374,35 @@ def test_ejected_larvae_are_marked_as_points_saved_in_the_json_and_counted(windo
     assert win.save()
     assert [s['label'] for s in read_nest_map(days[0])['shapes']].count(label) == 2
     assert 'Ejected' not in csv_path(days[0]).read_text()
+
+
+def test_probe_tips_are_points_in_their_rectangles_colours_and_never_read_as_a_probe():
+    assert [shape_type_for_label(label) for label in PROBE_TIP_LABELS] == ['point', 'point']
+    assert all(is_probe_tip_label(label) for label in PROBE_TIP_LABELS)
+    assert not any(is_probe_tip_label(label) for label in ('left temp probe (rectangle)', 'Eggs (points)', None))
+    # The 2021 analysis scripts find the probe rectangles by "temp probe" and read "larva" as larvae.
+    assert not any('temp probe' in label.lower() or 'larva' in label.lower() for label in PROBE_TIP_LABELS)
+    # In the annotated image each tip takes its rectangle's colour: red left, orange right.
+    assert PROBE_TIP_BGR == {'left probe tip (point)': (0, 0, 255), 'right probe tip (point)': (0, 165, 255)}
+    image = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
+    drawn = render_annotated(image, [_ejected(label, 60.0 + 80 * k, 60.0) for k, label in enumerate(PROBE_TIP_LABELS)])
+    assert [tuple(int(v) for v in drawn[60, 60 + 80 * k]) for k in range(2)] == list(PROBE_TIP_BGR.values())
+    # Kept in the brood-map CSV as points, and carried onto the next day like the rectangles.
+    data = {'shapes': DAY_ONE_SHAPES[:1] + [_ejected(PROBE_TIP_LABELS[0], 5.0, 6.0)]}
+    assert csv_text(data).splitlines()[2].split(',')[:7] == ['1', 'left probe tip (point)', '', '1', 'point', '5.0', '6.0']
+
+
+def test_a_probe_tip_is_marked_as_a_point_in_its_rectangles_colour_and_saved(window, monkeypatch):
+    win, days = window
+    tip = PROBE_TIP_LABELS[0]
+    accept_label(monkeypatch, tip)
+    win.set_mode('point')
+    click(win.canvas, 300, 150)
+    assert [(s['label'], s['shape_type']) for s in win.shapes[4:]] == [(tip, 'point')]
+    assert win.color_for(tip) == win.color_for('left temp probe (rectangle)')
+    assert win.save()
+    assert [s['label'] for s in read_nest_map(days[0])['shapes']].count(tip) == 1
+    assert tip in csv_path(days[0]).read_text()
 
 
 def test_a_circle_moves_on_the_first_drag_and_resizes_from_its_outline(window):
