@@ -154,6 +154,46 @@ class BeeCropSearchTests(unittest.TestCase):
         params.adaptiveThreshWinSizeMax = 30  # windows 3..30 -> largest 31
         self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968), 99)
 
+    def test_tag_margin_leaves_out_the_threshold_window(self):
+        params = MarkerDetector()._create_detector_params({
+            'maxMarkerPerimeterRate': 0.052808, 'adaptiveThreshWinSizeMin': 3,
+            'adaptiveThreshWinSizeMax': 150, 'adaptiveThreshWinSizeStep': 3})
+        # 209 px contour: 52.25 px reach + 26.1 nearby + 3 border + 2, whatever the window.
+        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'tag'), 84)
+        params.adaptiveThreshWinSizeMax = 30
+        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'tag'), 84)
+        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968), 99)  # exact is the default
+        with self.assertRaises(ValueError):
+            MarkerDetector(bee_crop_margin='small')
+
+    def test_tag_margin_reads_the_same_tags_in_smaller_crops(self):
+        frame, boxes, _ = synthetic_frame()
+        full, exact = self.detectors()
+        tag = MarkerDetector(aruco_dicts=['4x4_50'], aruco_params=BANK, enable_qr=False, detection_workers=4,
+                             search_bee_crops=True, bee_crop_margin='tag')
+        sizes = {}
+        for name, detector in (('exact', exact), ('tag', tag)):
+            shapes = []
+            real = cv2.aruco.ArucoDetector
+
+            def recording(dictionary, params, shapes=shapes, real=real):
+                made = real(dictionary, params)
+                return Mock(detectMarkers=lambda region: (shapes.append(region.shape), made.detectMarkers(region))[1])
+
+            with patch('core.marker_detector.cv2.aruco.ArucoDetector', side_effect=recording):
+                detector._detect_aruco_bank_in_boxes(frame, boxes)
+            sizes[name] = sum(h * w for h, w in shapes)
+        # This bank's windows are narrow (45 and 23 px), so the saving is modest here.
+        self.assertLess(sizes['tag'], 0.9 * sizes['exact'])
+
+        annotations = [{'mask_id': index + 1, 'category': 'bee', 'bbox': box} for index, box in enumerate(boxes)]
+        expected = full.detect_aruco_in_bee_instances(frame, annotations)
+        got = tag.detect_aruco_in_bee_instances(frame, annotations)
+        self.assertGreaterEqual(len(expected), 4)
+        self.assertEqual({k: v.marker_id for k, v in got.items()}, {k: v.marker_id for k, v in expected.items()})
+        for instance_id in expected:  # clean synthetic tags: corners match too
+            np.testing.assert_allclose(got[instance_id].corners, expected[instance_id].corners, atol=0.01)
+
     def test_crops_keep_the_full_frame_pixel_limits_on_tag_size(self):
         _, crops = self.detectors()
         made = []
@@ -297,12 +337,43 @@ class FullFrameOptionTests(unittest.TestCase):
             self.assertEqual(baseline.config_signature, other.config_signature)
             self.assertEqual(baseline.analysis_config_signature, other.analysis_config_signature)
 
+    def test_crop_margin_cli_flag_and_resume_signature(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video, model = root / 'sample.mp4', root / 'bee.pt'
+            video.touch()
+            model.touch()
+            defaults = cli.load_saved_defaults()
+            defaults.update({key: None for key in (
+                'bee_model', 'hive_model', 'pollen_model', 'chamber_model', 'tag_map', 'exclude_tags')})
+            defaults['aruco_crop_margin'] = 'exact'
+            base = ['cli', '--video', str(video), '--bee-model', str(model), '--output-folder', str(root / 'out')]
+            for extra, expected in (([], 'exact'), (['--aruco-crop-margin', 'tag'], 'tag')):
+                with patch.object(cli, 'load_saved_defaults', return_value=defaults), \
+                        patch.object(sys, 'argv', base + extra):
+                    self.assertEqual(cli.build_config(cli.parse_args())['aruco_crop_margin'], expected)
+        # Exact crops resume runs started before the option existed; the tag margin can change
+        # reads, so it does not, unless the whole frame is searched anyway.
+        baseline = BatchVideoInferenceWorker({})
+        exact = BatchVideoInferenceWorker({'aruco_crop_margin': 'exact'})
+        tag = BatchVideoInferenceWorker({'aruco_crop_margin': 'tag'})
+        full = BatchVideoInferenceWorker({'aruco_crop_margin': 'tag', 'aruco_full_frame': True})
+        self.assertEqual(baseline.analysis_config_signature, exact.analysis_config_signature)
+        self.assertNotEqual(baseline.analysis_config_signature, tag.analysis_config_signature)
+        self.assertEqual(baseline.analysis_config_signature, full.analysis_config_signature)
+
     def test_processor_option(self):
         processor = BatchVideoProcessor(
             Path('synthetic.mp4'), 'synthetic', None, None, None, None, 0.5, 0.5,
             aruco_dicts=['4x4_50'], aruco_search_bee_crops=False,
             compute_spatial_metrics=False, log_callback=lambda message: None)
         self.assertFalse(processor.marker_detector.search_bee_crops)
+        self.assertEqual(processor.marker_detector.bee_crop_margin, 'exact')
+        processor = BatchVideoProcessor(
+            Path('synthetic.mp4'), 'synthetic', None, None, None, None, 0.5, 0.5,
+            aruco_dicts=['4x4_50'], aruco_bee_crop_margin='tag',
+            compute_spatial_metrics=False, log_callback=lambda message: None)
+        self.assertEqual(processor.marker_detector.bee_crop_margin, 'tag')
 
 
 if __name__ == '__main__':

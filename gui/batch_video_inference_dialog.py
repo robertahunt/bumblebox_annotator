@@ -494,6 +494,18 @@ class BatchVideoInferenceConfigDialog(QDialog):
         )
         aruco_form.addRow("Detection workers:", self.aruco_detection_workers_spin)
 
+        self.aruco_crop_margin_combo = QComboBox()
+        self.aruco_crop_margin_combo.addItem("Exact (reads what the whole frame reads)", "exact")
+        self.aruco_crop_margin_combo.addItem("Tag size (faster)", "tag")
+        self.aruco_crop_margin_combo.setToolTip(
+            "Tags are searched for only around each bee. Exact pads each bee's box by everything a "
+            "read can depend on (the largest tag, nearby candidates and half the widest threshold "
+            "window), so the reads match a whole-frame search. Tag size leaves out the threshold "
+            "window: much smaller crops and faster, especially on crowded frames, but a rare "
+            "borderline read can be lost (2 in 10,607 on 2021 recordings)."
+        )
+        aruco_form.addRow("Crop margin around bees:", self.aruco_crop_margin_combo)
+
         self.aruco_optimize_check = QCheckBox("Optimize parameter bank before tracking")
         self.aruco_optimize_check.setChecked(False)
         self.aruco_optimize_check.setToolTip(
@@ -885,6 +897,8 @@ class BatchVideoInferenceConfigDialog(QDialog):
         self.aruco_max_combinations_spin.setValue(self._setting_int("aruco/max_combinations", 750))
         self.aruco_workers_spin.setValue(self._setting_int("aruco/workers", self.aruco_workers_spin.value()))
         self.aruco_detection_workers_spin.setValue(self._setting_int("aruco/detection_workers", self.aruco_detection_workers_spin.value()))
+        margin_index = self.aruco_crop_margin_combo.findData(self._setting_text("aruco/crop_margin", "exact"))
+        self.aruco_crop_margin_combo.setCurrentIndex(max(0, margin_index))
         self.aruco_bank_size_spin.setValue(self._setting_int("aruco/bank_size", 5))
         self.aruco_expected_tags_spin.setValue(self._setting_float("aruco/expected_tags", 0.0))
         self.aruco_tag_list_edit.setText(self._setting_text("aruco/tag_list_path", ""))
@@ -958,6 +972,7 @@ class BatchVideoInferenceConfigDialog(QDialog):
         self.settings.setValue("aruco/max_combinations", self.aruco_max_combinations_spin.value())
         self.settings.setValue("aruco/workers", self.aruco_workers_spin.value())
         self.settings.setValue("aruco/detection_workers", self.aruco_detection_workers_spin.value())
+        self.settings.setValue("aruco/crop_margin", self.aruco_crop_margin_combo.currentData())
         self.settings.setValue("aruco/bank_size", self.aruco_bank_size_spin.value())
         self.settings.setValue("aruco/expected_tags", self.aruco_expected_tags_spin.value())
         self.settings.setValue("aruco/tag_list_path", self.aruco_tag_list_edit.text())
@@ -1021,6 +1036,7 @@ class BatchVideoInferenceConfigDialog(QDialog):
         optimize_enabled = aruco_enabled and self.aruco_optimize_check.isChecked()
         base_controls = [
             self.aruco_detection_workers_spin,
+            self.aruco_crop_margin_combo,
             self.aruco_dictionary_combo,
             self.aruco_optimize_check,
             self.aruco_tag_list_edit,
@@ -1526,6 +1542,7 @@ class BatchVideoInferenceConfigDialog(QDialog):
             'pixel_size_mm': self.pixel_size_mm_spin.value() if self.pixel_size_mm_spin.value() > 0 else None,
             'enable_aruco': self.enable_aruco_check.isChecked(),
             'aruco_detection_workers': self.aruco_detection_workers_spin.value(),
+            'aruco_crop_margin': self.aruco_crop_margin_combo.currentData(),
             'aruco_dictionary': aruco_dictionary,
             'aruco_dictionary_mode': aruco_dictionary_mode,
             'tag_list_path': tag_list_path or None,

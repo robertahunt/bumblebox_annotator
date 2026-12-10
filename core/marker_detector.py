@@ -60,6 +60,8 @@ class MarkerDetector:
         'minDistanceToBorder': 3,
         'cornerRefinementMethod': 1,  # 0=none, 1=subpix, 2=contour
     }
+
+    BEE_CROP_MARGINS = ('exact', 'tag')
     
     def __init__(
         self,
@@ -74,6 +76,7 @@ class MarkerDetector:
         debug_folder: Optional[str] = None,
         detection_workers: int = 1,
         search_bee_crops: bool = False,
+        bee_crop_margin: str = 'exact',
     ):
         """
         Initialize marker detector.
@@ -88,10 +91,16 @@ class MarkerDetector:
             enable_qr: Enable QR code detection
             detection_workers: Maximum concurrent full-frame ArUco detector calls.
             search_bee_crops: In detect_aruco_in_bee_instances, search only around each bee's
-                box instead of the whole frame. Finds the same markers as a full-frame search
-                (see _bee_crop_padding); falls back to the full frame when crops would not be
-                smaller.
+                box instead of the whole frame; falls back to the full frame when crops would
+                not be smaller.
+            bee_crop_margin: How far bee crops extend past the box (see _bee_crop_padding).
+                'exact' finds the same markers as a full-frame search. 'tag' leaves out the
+                threshold window, so crops are smaller and faster, but thresholding near a
+                crop's edge can differ from the full frame and lose a borderline read.
         """
+        if bee_crop_margin not in self.BEE_CROP_MARGINS:
+            raise ValueError(f'bee_crop_margin must be one of {self.BEE_CROP_MARGINS}')
+        self.bee_crop_margin = bee_crop_margin
         self.search_bee_crops = bool(search_bee_crops)
         self.min_confidence = min_confidence
         self.enable_aruco = enable_aruco
@@ -229,9 +238,10 @@ class MarkerDetector:
                 executor.shutdown(wait=True, cancel_futures=True)
 
     @staticmethod
-    def _bee_crop_padding(detector_params, frame_max: int) -> int:
-        """Pixels around a bee box that detecting a marker centred in that box can depend on.
+    def _bee_crop_padding(detector_params, frame_max: int, margin: str = 'exact') -> int:
+        """Pixels a bee crop extends past the bee's box.
 
+        'exact': every pixel that detecting a marker centred in the box can depend on.
         ArUco detection is local, so a crop finds the same markers as the full frame as long
         as every pixel the detection reads is far enough from the crop's edge to be
         thresholded the same way. From a marker's centre, that reach is the sum of:
@@ -240,16 +250,29 @@ class MarkerDetector:
           - nearby candidates that can be grouped with it (minMarkerDistanceRate * P);
           - half the largest adaptive-threshold window, which sets each pixel's threshold;
           - the border margin and two pixels of rounding.
-        With an uncapped perimeter (the default rate of 4.0) this is larger than the frame.
+        OpenCV's decoding of a borderline candidate can still depend on where the crop starts
+        (float rounding at different coordinates), so a rare faint tag or false marker can
+        differ from the full frame even so.
+
+        'tag': all of the above except the threshold window, so the largest allowed tag
+        centred anywhere in the box, and every candidate that can be grouped with it, still
+        fit in the crop. Pixels near the crop's edge are then thresholded with part of their
+        window outside the crop (OpenCV repeats the edge pixels there), which can lose a
+        borderline read. The window term is the largest part of the exact margin (75 px for
+        a 151 px window), so these crops are much smaller.
+
+        With an uncapped perimeter (the default rate of 4.0) either is larger than the frame.
         """
         p = detector_params
         max_perimeter = int(p.maxMarkerPerimeterRate * frame_max)
-        step = max(1, int(p.adaptiveThreshWinSizeStep))
-        win_min = int(p.adaptiveThreshWinSizeMin)
-        largest_window = win_min + max(0, (int(p.adaptiveThreshWinSizeMax) - win_min) // step) * step
-        largest_window += 1 - largest_window % 2  # OpenCV rounds even windows up
         nearby = max(float(p.minMarkerDistanceRate) * max_perimeter, float(p.cornerRefinementWinSize))
-        reach = max_perimeter / 4.0 + nearby + largest_window // 2 + int(p.minDistanceToBorder) + 2
+        reach = max_perimeter / 4.0 + nearby + int(p.minDistanceToBorder) + 2
+        if margin != 'tag':
+            step = max(1, int(p.adaptiveThreshWinSizeStep))
+            win_min = int(p.adaptiveThreshWinSizeMin)
+            largest_window = win_min + max(0, (int(p.adaptiveThreshWinSizeMax) - win_min) // step) * step
+            largest_window += 1 - largest_window % 2  # OpenCV rounds even windows up
+            reach += largest_window // 2
         return int(np.ceil(reach))
 
     @staticmethod
@@ -275,11 +298,12 @@ class MarkerDetector:
     def _detect_aruco_bank_in_boxes(self, image, boxes):
         """Run the bank only around bee boxes ([x, y, w, h]); same return shape as _detect_aruco_bank.
 
-        Each crop keeps only markers centred inside its own box: those are found exactly as in
-        the full frame (see _bee_crop_padding), and they are the only ones the bee matcher can
-        use. Markers near a crop's edge belong to a neighbour and may be thresholded
-        differently there, so they are left to that neighbour's crop. A parameter set whose
-        crops would add up to at least the whole frame runs on the full frame instead.
+        Each crop keeps only markers centred inside its own box: with the 'exact' margin those
+        are found exactly as in the full frame (see _bee_crop_padding), and they are the only
+        ones the bee matcher can use. Markers near a crop's edge belong to a neighbour and may
+        be thresholded differently there, so they are left to that neighbour's crop. A
+        parameter set whose crops would add up to at least the whole frame runs on the full
+        frame instead.
 
         Subpixel corner refinement runs on the full frame, not in the crop: on blurry tags,
         where it lands depends on the size of the corner's coordinates (float32 rounding over
@@ -295,7 +319,7 @@ class MarkerDetector:
         jobs = []
         for job_index, (dict_name, entry) in enumerate(bank_jobs):
             full_params = self._create_detector_params(entry['params'])
-            pad = self._bee_crop_padding(full_params, frame_max)
+            pad = self._bee_crop_padding(full_params, frame_max, self.bee_crop_margin)
             crops = []
             for box in boxes:
                 x, y, w, h = (float(v) for v in box)

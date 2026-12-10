@@ -126,6 +126,7 @@ def load_saved_defaults():
         "aruco_bank_size": int_value("aruco/bank_size", 6),
         "aruco_workers": int_value("aruco/workers", max(1, min(15, (os.cpu_count() or 2) - 1))),
         "aruco_detection_workers": max(1, int_value("aruco/detection_workers", 8)),
+        "aruco_crop_margin": "tag" if text_value("aruco/crop_margin", "exact") == "tag" else "exact",
         "aruco_expected_tags": float_value("aruco/expected_tags", 0.0),
         "aruco_tuning_scope": "folder" if text_value("aruco/tuning_scope", "video") == "folder" else "video",
         "aruco_auto_tag_size": bool_value("aruco/auto_tag_size", False),
@@ -214,6 +215,11 @@ def parse_args():
     parser.add_argument('--aruco-full-frame', action='store_true',
                         help='Search the whole frame for tags instead of only around each bee. Finds the same '
                              'tags; slower. For checking the faster default.')
+    parser.add_argument('--aruco-crop-margin', choices=['exact', 'tag'], default=saved['aruco_crop_margin'],
+                        help="How far the tag search around each bee extends past its box (default: saved "
+                             "setting or exact). 'exact' reads what a whole-frame search reads; 'tag' leaves "
+                             "room for the largest allowed tag and its nearby candidates but not the threshold "
+                             "window: much smaller crops and faster, but a rare borderline read can be lost.")
     parser.add_argument("--expected-tags", type=float, default=saved["aruco_expected_tags"])
     parser.add_argument("--aruco-tune-per", choices=["video", "folder"], default=saved["aruco_tuning_scope"],
                         help="Tune the ArUco parameter bank for each video, or once for each folder of videos "
@@ -421,6 +427,7 @@ def build_config(args):
         "enable_aruco": not args.no_aruco,
         "aruco_detection_workers": args.aruco_detection_workers,
         "aruco_full_frame": bool(getattr(args, 'aruco_full_frame', False)),
+        "aruco_crop_margin": getattr(args, 'aruco_crop_margin', 'exact'),
         "aruco_dictionary": args.aruco_dictionary,
         "aruco_dictionary_mode": "single",
         "tag_list_path": str(args.tag_map.expanduser()) if args.tag_map else None,

@@ -331,6 +331,10 @@ class BatchVideoInferenceWorker(QThread):
             if not optimization.get('auto_tag_size'):
                 optimization.pop('auto_tag_size', None)
             config_items['aruco_optimization'] = optimization
+        # Exact-margin crops read what the whole frame reads (searching the whole frame is not in
+        # the signature either); the smaller 'tag' margin can change reads.
+        if config_items.get('aruco_crop_margin', 'exact') == 'exact' or config_items.get('aruco_full_frame'):
+            config_items.pop('aruco_crop_margin', None)
 
         def normalize(value):
             if isinstance(value, Path):
@@ -1783,6 +1787,7 @@ class BatchVideoInferenceWorker(QThread):
             aruco_params_bank=aruco_runtime_config.get('aruco_params_bank'),
             aruco_detection_workers=self.config.get('aruco_detection_workers', 8),
             aruco_search_bee_crops=not self.config.get('aruco_full_frame', False),
+            aruco_bee_crop_margin=self.config.get('aruco_crop_margin', 'exact'),
             allowed_tag_ids=aruco_runtime_config.get('allowed_tag_ids'),
             excluded_tag_ids=aruco_runtime_config.get('excluded_tag_ids'),
             temporal_hive_prior=self.temporal_hive_prior,

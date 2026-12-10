@@ -233,7 +233,8 @@ class BatchVideoProcessor:
                  polygon_epsilon: float = 2.0,
                  fps_override: Optional[float] = None,
                  aruco_detection_workers: int = 8,
-                 aruco_search_bee_crops: bool = True):
+                 aruco_search_bee_crops: bool = True,
+                 aruco_bee_crop_margin: str = 'exact'):
         """
         Args:
             video_path: Path to video file
@@ -287,6 +288,10 @@ class BatchVideoProcessor:
             aruco_search_bee_crops: Search for tags only around each bee's box rather than the
                 whole frame. Finds the same tags, several times faster once the parameter bank
                 caps tag size (the "daily" profile does); False searches the whole frame.
+            aruco_bee_crop_margin: 'exact' pads each bee box by everything a tag read there can
+                depend on, so crops read what the whole frame reads; 'tag' leaves out the
+                threshold window: much smaller crops, faster, and a rare borderline read can be
+                lost (see MarkerDetector._bee_crop_padding).
         """
         self.fps_override = float(fps_override) if fps_override is not None else None
         if self.fps_override is not None and (not np.isfinite(self.fps_override) or self.fps_override <= 0):
@@ -385,6 +390,7 @@ class BatchVideoProcessor:
                 debug_folder=None,
                 detection_workers=aruco_detection_workers,
                 search_bee_crops=aruco_search_bee_crops,
+                bee_crop_margin=aruco_bee_crop_margin,
             )
         # Pixel count and centroid per mask, computed once per frame (see _mask_stats).
         self._mask_stats_cache: Dict[int, Tuple[np.ndarray, Tuple[int, Optional[Tuple[float, float]]]]] = {}
@@ -663,6 +669,10 @@ class BatchVideoProcessor:
                 f'(requested {self.marker_detector.detection_workers}; '
                 f'OpenCV threads unchanged: {cv2.getNumThreads()})'
             )
+            if self.marker_detector.search_bee_crops:
+                self._log(f'  ArUco search: around each bee, {self.marker_detector.bee_crop_margin} margin')
+            else:
+                self._log('  ArUco search: whole frame')
         if self.max_frames is not None and total_frames > 0:
             total_frames = min(total_frames, self.max_frames)
         frame_number = 0
