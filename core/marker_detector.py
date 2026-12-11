@@ -9,9 +9,12 @@ import cv2
 import numpy as np
 import os
 import threading
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Dict, Any, List, Tuple, Union
 from dataclasses import dataclass
+
+from core import aruco_fast
 
 
 @dataclass
@@ -23,6 +26,14 @@ class MarkerDetection:
     corners: np.ndarray  # Corner coordinates (4, 2) for ArUco, variable for QR
     dict_type: Optional[str] = None  # ArUco dictionary type (e.g., '4x4_50')
     center: Optional[Tuple[float, float]] = None  # Marker center (x, y)
+
+
+# One parameter set's search of one bee crop: which bank job and which of its boxes, the crop
+# rectangle (x0, y0, x1, y1), the bee's own box, the parameters to refine corners with on the full
+# frame (or None), the dictionary's marker size, the crop's perimeter rates, and the job's plan
+# for the shared search (or None when it has to be OpenCV's).
+_CropJob = namedtuple('_CropJob', 'job_index position dict_name entry rect own_box refine marker_size '
+                                  'min_rate max_rate plan')
 
 
 class MarkerDetector:
@@ -62,6 +73,10 @@ class MarkerDetector:
     }
 
     BEE_CROP_MARGINS = ('exact', 'tag')
+    # Shared bee-crop search: how many crops are compared with OpenCV at the start, and how
+    # often after that.
+    SHARED_CHECK_FIRST = 12
+    SHARED_CHECK_EVERY = 500
     
     def __init__(
         self,
@@ -77,6 +92,7 @@ class MarkerDetector:
         detection_workers: int = 1,
         search_bee_crops: bool = False,
         bee_crop_margin: str = 'tag',
+        shared_crop_search: bool = False,
     ):
         """
         Initialize marker detector.
@@ -97,11 +113,27 @@ class MarkerDetector:
                 'tag' (default) only leaves room for the largest allowed tag, so crops are small
                 and fast, but a borderline read near a crop's edge can be lost or land slightly
                 differently. 'exact' finds the same markers as a full-frame search.
+            shared_crop_search: Search each bee crop with the whole parameter bank at once
+                (core/aruco_fast.py) instead of one OpenCV detector call per parameter set. The
+                markers are the same; work the sets have in common is done once. Needs the
+                compiled module (native/build_aruco_candidates.sh); without it, or for detector
+                modes it does not cover, the search is OpenCV's as before. The first
+                SHARED_CHECK_FIRST crops and every SHARED_CHECK_EVERY-th after are searched both
+                ways and compared; any difference switches this detector back to OpenCV for
+                good. Setting BUMBLEBOX_ARUCO_SHARED_SEARCH=0 in the environment turns it off.
         """
         if bee_crop_margin not in self.BEE_CROP_MARGINS:
             raise ValueError(f'bee_crop_margin must be one of {self.BEE_CROP_MARGINS}')
         self.bee_crop_margin = bee_crop_margin
         self.search_bee_crops = bool(search_bee_crops)
+        self.shared_crop_search = (bool(shared_crop_search) and aruco_fast.available()
+                                   and os.environ.get('BUMBLEBOX_ARUCO_SHARED_SEARCH', '1') != '0')
+        self.shared_crop_search_requested = bool(shared_crop_search)
+        # crops searched the shared way, how many of those were also searched by OpenCV, and
+        # how many of the compared ones differed
+        self.shared_crop_search_stats = {'crops': 0, 'checked': 0, 'differed': 0}
+        self._crop_plans = {}
+        self._crop_dictionaries = {}
         self.min_confidence = min_confidence
         self.enable_aruco = enable_aruco
         self.enable_qr = enable_qr
@@ -238,6 +270,18 @@ class MarkerDetector:
                 executor.shutdown(wait=True, cancel_futures=True)
 
     @staticmethod
+    def _mask_has(mask, row: int, col: int) -> bool:
+        """Whether frame pixel (row, col) is inside the frame and set in mask.
+
+        mask is a full-frame array, or a cut-out with a hit(row, col) method
+        (core.box_mask.BoxMask), which answers without a full-frame array.
+        """
+        hit = getattr(mask, 'hit', None)
+        if hit is not None:
+            return hit(row, col)
+        return bool(0 <= row < mask.shape[0] and 0 <= col < mask.shape[1] and mask[row, col] > 0)
+
+    @staticmethod
     def _bee_crop_padding(detector_params, frame_max: int, margin: str) -> int:
         """Pixels a bee crop extends past the bee's box.
 
@@ -296,6 +340,51 @@ class MarkerDetector:
         refined = cv2.cornerSubPix(grey, quad.reshape(4, 1, 2).copy(), (window, window), (-1, -1), criteria)
         return refined.reshape(1, 4, 2)
 
+    def _crop_dictionary(self, dict_name: str):
+        dictionary = self._crop_dictionaries.get(dict_name)
+        if dictionary is None:
+            dictionary = self._crop_dictionaries[dict_name] = cv2.aruco.getPredefinedDictionary(
+                self.ARUCO_DICTS[dict_name])
+        return dictionary
+
+    def _crop_params(self, entry, refined_on_frame: bool):
+        """A bank entry's parameters as used on a bee crop (before the perimeter rates)."""
+        params = self._create_detector_params(entry['params'])
+        if refined_on_frame:
+            params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_NONE
+        return params
+
+    def _crop_plan(self, job_index: int, dict_name: str, entry, refined_on_frame: bool):
+        """The bank job's plan for the shared search, or None if it needs OpenCV's detector."""
+        if job_index not in self._crop_plans:
+            plan = aruco_fast.ParamsPlan(self._crop_dictionary(dict_name), self._crop_params(entry, refined_on_frame))
+            self._crop_plans[job_index] = plan if plan.ok else None
+        return self._crop_plans[job_index]
+
+    def _crop_detector(self, job: _CropJob):
+        """OpenCV's detector for one crop job."""
+        params = self._crop_params(job.entry, job.refine is not None)
+        params.minMarkerPerimeterRate = job.min_rate
+        params.maxMarkerPerimeterRate = job.max_rate
+        return cv2.aruco.ArucoDetector(self._crop_dictionary(job.dict_name), params)
+
+    def _markers_in_frame(self, grey, corners, ids, x_offset, y_offset, own_box, refine, marker_size):
+        """Markers found in a crop (or the frame) as [(corners in frame coordinates, id)], keeping
+        only those centred in the bee's own box when there is one."""
+        found = []
+        offset = np.array([x_offset, y_offset], dtype=np.float32)
+        for marker_corners, marker_id in zip(corners, ids):
+            shifted = (marker_corners + offset).astype(np.float32)
+            if refine is not None:
+                shifted = self._refine_corners_subpix(grey, shifted, refine, marker_size)
+            if own_box is not None:
+                cx, cy = shifted[0].mean(axis=0)  # as the bee matcher computes it
+                x, y, w, h = own_box
+                if not (x <= cx <= x + w and y <= cy <= y + h):
+                    continue
+            found.append((shifted, int(marker_id)))
+        return found
+
     def _detect_aruco_bank_in_boxes(self, image, boxes):
         """Run the bank only around bee boxes ([x, y, w, h]); same return shape as _detect_aruco_bank.
 
@@ -310,14 +399,19 @@ class MarkerDetector:
         where it lands depends on the size of the corner's coordinates (float32 rounding over
         its iterations), so refining at crop coordinates can end up to ~2 px from the
         full-frame result. Other refinement methods still run in the crop.
+
+        With shared_crop_search, parameter sets that give a bee the same crop are searched
+        together (core/aruco_fast.py), which finds the markers OpenCV's detector finds for each
+        set while doing the sets' common work once.
         """
         grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
         height, width = grey.shape[:2]
         frame_max = max(height, width)
         bank_jobs = self._aruco_jobs()
-        # (bank job index, detector, frame or crop, x offset, y offset, own box or None,
-        #  params to refine with on the full frame or None, dictionary marker size)
-        jobs = []
+        frame_jobs = []   # (bank job index, detector): the whole frame, by OpenCV
+        crop_jobs = []    # _CropJob: one crop, one parameter set, by OpenCV
+        shared = {}       # crop rectangle -> [_CropJob]: one crop, all its parameter sets together
+        found = []        # per bank job, the markers of each of its crops (or of the frame)
         for job_index, (dict_name, entry) in enumerate(bank_jobs):
             full_params = self._create_detector_params(entry['params'])
             pad = self._bee_crop_padding(full_params, frame_max, self.bee_crop_margin)
@@ -329,7 +423,8 @@ class MarkerDetector:
                 if x1 > x0 and y1 > y0:
                     crops.append((x0, y0, x1, y1, (x, y, w, h)))
             if sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1, _ in crops) >= width * height:
-                jobs.append((job_index, entry['detector'], grey, 0, 0, None, None, None))
+                frame_jobs.append((job_index, entry['detector']))
+                found.append([[]])
                 continue
             # Perimeter limits are rates of the image's longest side: carry the full frame's
             # integer pixel limits over to each crop exactly.
@@ -338,58 +433,106 @@ class MarkerDetector:
             refine = None
             if full_params.cornerRefinementMethod == cv2.aruco.CORNER_REFINE_SUBPIX:
                 refine = full_params
-            dictionary = cv2.aruco.getPredefinedDictionary(self.ARUCO_DICTS[dict_name])
-            for x0, y0, x1, y1, own_box in crops:
+            marker_size = self._crop_dictionary(dict_name).markerSize
+            plan = self._crop_plan(job_index, dict_name, entry, refine is not None) if self.shared_crop_search else None
+            found.append([[] for _ in crops])
+            for position, (x0, y0, x1, y1, own_box) in enumerate(crops):
                 crop_max = max(x1 - x0, y1 - y0)
-                crop_params = self._create_detector_params(entry['params'])
-                crop_params.minMarkerPerimeterRate = (min_pixels + 0.5) / crop_max
-                crop_params.maxMarkerPerimeterRate = (max_pixels + 0.5) / crop_max
-                if refine is not None:
-                    crop_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_NONE
-                detector = cv2.aruco.ArucoDetector(dictionary, crop_params)
-                jobs.append((job_index, detector, grey[y0:y1, x0:x1], x0, y0, own_box,
-                             refine, dictionary.markerSize))
+                job = _CropJob(job_index, position, dict_name, entry, (x0, y0, x1, y1), own_box, refine, marker_size,
+                               (min_pixels + 0.5) / crop_max, (max_pixels + 0.5) / crop_max, plan)
+                if plan is not None and crop_max <= aruco_fast.MAX_SIDE:
+                    shared.setdefault(job.rect, []).append(job)
+                else:
+                    crop_jobs.append(job)
 
-        def run(job):
-            job_index, detector, region, x_offset, y_offset, own_box, refine, marker_size = job
-            corners, ids, _ = detector.detectMarkers(region)
-            if ids is None or len(ids) == 0:
-                return job_index, []
-            found = []
-            offset = np.array([x_offset, y_offset], dtype=np.float32)
-            for marker_corners, marker_id in zip(corners, ids.reshape(-1)):
-                shifted = (marker_corners + offset).astype(np.float32)
-                if refine is not None:
-                    shifted = self._refine_corners_subpix(grey, shifted, refine, marker_size)
-                if own_box is not None:
-                    cx, cy = shifted[0].mean(axis=0)  # as the bee matcher computes it
-                    x, y, w, h = own_box
-                    if not (x <= cx <= x + w and y <= cy <= y + h):
-                        continue
-                found.append((shifted, int(marker_id)))
-            return job_index, found
+        def run_frame(task):
+            job_index, detector = task
+            corners, ids, _ = detector.detectMarkers(grey)
+            if ids is not None and len(ids):
+                found[job_index][0] = self._markers_in_frame(grey, corners, ids.reshape(-1), 0, 0, None, None, None)
+
+        def run_crop(job):
+            x0, y0, x1, y1 = job.rect
+            corners, ids, _ = self._crop_detector(job).detectMarkers(grey[y0:y1, x0:x1])
+            if ids is not None and len(ids):
+                found[job.job_index][job.position] = self._markers_in_frame(
+                    grey, corners, ids.reshape(-1), x0, y0, job.own_box, job.refine, job.marker_size)
+
+        def run_shared(jobs, check):
+            """All of one crop's parameter sets together. With ``check``, OpenCV's detector runs
+            too, its markers are the ones used, and the return value says whether the shared
+            search found the same."""
+            x0, y0, x1, y1 = jobs[0].rect
+            region = grey[y0:y1, x0:x1]
+            try:
+                results = aruco_fast.detect_bank(region, [(job.plan, job.min_rate, job.max_rate) for job in jobs])
+            except Exception as error:  # the search is then OpenCV's, for this crop and from now on
+                print(f"[MarkerDetector] Shared bee-crop tag search failed ({error!r})")
+                for job in jobs:
+                    run_crop(job)
+                return False
+            same = True
+            for job, (corners, ids, rejected) in zip(jobs, results):
+                if check:
+                    reference = self._crop_detector(job).detectMarkers(region)
+                    same = aruco_fast.same_markers(reference, (corners, ids, rejected)) and same
+                    corners = reference[0]
+                    ids = [] if reference[1] is None else reference[1].reshape(-1)
+                if len(ids):
+                    found[job.job_index][job.position] = self._markers_in_frame(
+                        grey, corners, ids, x0, y0, job.own_box, job.refine, job.marker_size)
+            return same
+
+        def run_all(calls):
+            workers = self._worker_count(len(calls))
+            if workers == 1:
+                return [call(*args) for call, *args in calls]
+            executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='aruco-crop')
+            try:
+                futures = [executor.submit(call, *args) for call, *args in calls]
+                # Results are stored by bank job and box, so completion order does not matter.
+                return [future.result() for future in futures]
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
 
         with self._aruco_lock:
-            workers = self._worker_count(len(jobs))
-            if workers == 1:
-                results = [run(job) for job in jobs]
+            groups = list(shared.values())
+            stats = self.shared_crop_search_stats
+            # Crops to search both ways. They go first, so that a difference sends every other
+            # crop of this frame to OpenCV as well.
+            checked = [index for index in range(len(groups))
+                       if stats['crops'] + index < self.SHARED_CHECK_FIRST
+                       or (stats['crops'] + index) % self.SHARED_CHECK_EVERY == 0]
+            if checked:
+                outcomes = run_all([(run_shared, groups[index], True) for index in checked])
+                stats['checked'] += len(checked)
+                differed = outcomes.count(False)
+                if differed:
+                    stats['differed'] += differed
+                    self.shared_crop_search = False
+                    print(f"[MarkerDetector] WARNING: the shared bee-crop tag search differed from OpenCV's "
+                          f"detector on {differed} of {len(checked)} crops compared in this frame, after "
+                          f"{stats['crops']} crops searched and {stats['checked'] - len(checked)} compared without "
+                          f"a difference. Using OpenCV's detector from here on.")
+            compared = set(checked)
+            rest = [group for index, group in enumerate(groups) if index not in compared]
+            calls = [(run_frame, task) for task in frame_jobs] + [(run_crop, job) for job in crop_jobs]
+            if self.shared_crop_search:
+                calls += [(run_shared, group, False) for group in rest]
+                stats['crops'] += len(groups)
             else:
-                executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='aruco-crop')
-                try:
-                    futures = [executor.submit(run, job) for job in jobs]
-                    # Keep bank and box order regardless of completion order.
-                    results = [future.result() for future in futures]
-                finally:
-                    executor.shutdown(wait=True, cancel_futures=True)
+                calls += [(run_crop, job) for group in rest for job in group]
+                stats['crops'] += len(checked)
+            failed = run_all(calls).count(False)
+            if failed:
+                self.shared_crop_search = False
 
-        per_job = [[] for _ in bank_jobs]
-        for job_index, found in results:
-            per_job[job_index].extend(found)
         output = []
-        for (dict_name, entry), found in zip(bank_jobs, per_job):
-            if found:
-                corners = tuple(marker_corners for marker_corners, _ in found)
-                ids = np.array([[marker_id] for _, marker_id in found], dtype=np.int32)
+        for (dict_name, entry), per_crop in zip(bank_jobs, found):
+            markers = [marker for crop_markers in per_crop for marker in crop_markers]
+            if markers:
+                corners = tuple(marker_corners for marker_corners, _ in markers)
+                ids = np.array([[marker_id] for _, marker_id in markers], dtype=np.int32)
             else:
                 corners, ids = (), None
             output.append((dict_name, entry, corners, ids))
@@ -949,9 +1092,7 @@ class MarkerDetector:
                         cy_int, cx_int = int(cy), int(cx)
                         
                         # Check if center is in mask
-                        center_in_mask = (0 <= cy_int < mask.shape[0] and 
-                                          0 <= cx_int < mask.shape[1] and 
-                                          mask[cy_int, cx_int] > 0)
+                        center_in_mask = self._mask_has(mask, cy_int, cx_int)
                         
                         # If center is not in mask, check if any corner is
                         # This handles edge cases where marker is at boundary
@@ -960,9 +1101,7 @@ class MarkerDetector:
                             corners = marker['corners']
                             for corner in corners:
                                 corner_x, corner_y = int(corner[0]), int(corner[1])
-                                if (0 <= corner_y < mask.shape[0] and 
-                                    0 <= corner_x < mask.shape[1] and 
-                                    mask[corner_y, corner_x] > 0):
+                                if self._mask_has(mask, corner_y, corner_x):
                                     marker_in_instance = True
                                     break
                         
