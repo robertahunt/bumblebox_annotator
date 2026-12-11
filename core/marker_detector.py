@@ -94,9 +94,9 @@ class MarkerDetector:
                 box instead of the whole frame; falls back to the full frame when crops would
                 not be smaller.
             bee_crop_margin: How far bee crops extend past the box (see _bee_crop_padding).
-                'exact' finds the same markers as a full-frame search. 'tag' leaves out the
-                threshold window, so crops are smaller and faster, but thresholding near a
-                crop's edge can differ from the full frame and lose a borderline read.
+                'exact' finds the same markers as a full-frame search. 'tag' only leaves room
+                for the largest allowed tag, so crops are smaller and faster, but a borderline
+                read near a crop's edge can be lost or land slightly differently.
         """
         if bee_crop_margin not in self.BEE_CROP_MARGINS:
             raise ValueError(f'bee_crop_margin must be one of {self.BEE_CROP_MARGINS}')
@@ -254,20 +254,21 @@ class MarkerDetector:
         (float rounding at different coordinates), so a rare faint tag or false marker can
         differ from the full frame even so.
 
-        'tag': all of the above except the threshold window, so the largest allowed tag
-        centred anywhere in the box, and every candidate that can be grouped with it, still
-        fit in the crop. Pixels near the crop's edge are then thresholded with part of their
-        window outside the crop (OpenCV repeats the edge pixels there), which can lose a
-        borderline read. The window term is the largest part of the exact margin (75 px for
-        a 151 px window), so these crops are much smaller.
+        'tag': only the marker's extent, the border margin and the rounding, so the largest
+        allowed tag centred anywhere in the box still fits in the crop. Pixels near the crop's
+        edge are then thresholded with part of their window outside the crop (OpenCV repeats
+        the edge pixels there), and candidates just outside the crop are not seen, so a
+        borderline read can be lost, a corner can land slightly differently, or a false
+        marker can appear. The threshold window is the largest part of the exact margin
+        (75 px for a 151 px window), so these crops are much smaller.
 
         With an uncapped perimeter (the default rate of 4.0) either is larger than the frame.
         """
         p = detector_params
         max_perimeter = int(p.maxMarkerPerimeterRate * frame_max)
-        nearby = max(float(p.minMarkerDistanceRate) * max_perimeter, float(p.cornerRefinementWinSize))
-        reach = max_perimeter / 4.0 + nearby + int(p.minDistanceToBorder) + 2
+        reach = max_perimeter / 4.0 + int(p.minDistanceToBorder) + 2
         if margin != 'tag':
+            reach += max(float(p.minMarkerDistanceRate) * max_perimeter, float(p.cornerRefinementWinSize))
             step = max(1, int(p.adaptiveThreshWinSizeStep))
             win_min = int(p.adaptiveThreshWinSizeMin)
             largest_window = win_min + max(0, (int(p.adaptiveThreshWinSizeMax) - win_min) // step) * step

@@ -154,14 +154,16 @@ class BeeCropSearchTests(unittest.TestCase):
         params.adaptiveThreshWinSizeMax = 30  # windows 3..30 -> largest 31
         self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968), 99)
 
-    def test_tag_margin_leaves_out_the_threshold_window(self):
+    def test_tag_margin_leaves_room_for_the_largest_tag_only(self):
         params = MarkerDetector()._create_detector_params({
             'maxMarkerPerimeterRate': 0.052808, 'adaptiveThreshWinSizeMin': 3,
             'adaptiveThreshWinSizeMax': 150, 'adaptiveThreshWinSizeStep': 3})
-        # 209 px contour: 52.25 px reach + 26.1 nearby + 3 border + 2, whatever the window.
-        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'tag'), 84)
+        # 209 px contour: 52.25 px reach + 3 border + 2, whatever the window or neighbour distance.
+        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'tag'), 58)
         params.adaptiveThreshWinSizeMax = 30
-        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'tag'), 84)
+        params.minMarkerDistanceRate = 0.5
+        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'tag'), 58)
+        params.minMarkerDistanceRate = 0.125
         self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968), 99)  # exact is the default
         with self.assertRaises(ValueError):
             MarkerDetector(bee_crop_margin='small')

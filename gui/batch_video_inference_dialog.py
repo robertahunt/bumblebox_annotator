@@ -500,9 +500,10 @@ class BatchVideoInferenceConfigDialog(QDialog):
         self.aruco_crop_margin_combo.setToolTip(
             "Tags are searched for only around each bee. Exact pads each bee's box by everything a "
             "read can depend on (the largest tag, nearby candidates and half the widest threshold "
-            "window), so the reads match a whole-frame search. Tag size leaves out the threshold "
-            "window: much smaller crops and faster, especially on crowded frames, but a rare "
-            "borderline read can be lost (2 in 10,607 on 2021 recordings)."
+            "window), so the reads match a whole-frame search. Tag size only leaves room for the "
+            "largest allowed tag: much smaller crops and faster, especially on crowded frames, but "
+            "a rare borderline read can be lost or its corners land differently (on 2021 recordings, "
+            "4 of 10,607 reads lost and 2 moved)."
         )
         aruco_form.addRow("Crop margin around bees:", self.aruco_crop_margin_combo)
 

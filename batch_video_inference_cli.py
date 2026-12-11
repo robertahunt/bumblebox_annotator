@@ -217,9 +217,9 @@ def parse_args():
                              'tags; slower. For checking the faster default.')
     parser.add_argument('--aruco-crop-margin', choices=['exact', 'tag'], default=saved['aruco_crop_margin'],
                         help="How far the tag search around each bee extends past its box (default: saved "
-                             "setting or exact). 'exact' reads what a whole-frame search reads; 'tag' leaves "
-                             "room for the largest allowed tag and its nearby candidates but not the threshold "
-                             "window: much smaller crops and faster, but a rare borderline read can be lost.")
+                             "setting or exact). 'exact' reads what a whole-frame search reads; 'tag' only "
+                             "leaves room for the largest allowed tag: much smaller crops and faster, but a "
+                             "rare borderline read can be lost or its corners move.")
     parser.add_argument("--expected-tags", type=float, default=saved["aruco_expected_tags"])
     parser.add_argument("--aruco-tune-per", choices=["video", "folder"], default=saved["aruco_tuning_scope"],
                         help="Tune the ArUco parameter bank for each video, or once for each folder of videos "

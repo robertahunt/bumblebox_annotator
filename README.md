@@ -118,14 +118,18 @@ same configuration.
 Most of that margin is half the widest threshold window (75 px for a 151 px window),
 so on crowded frames the crops add up to more than the frame and the search falls
 back to the whole frame. **Crop margin around bees** in the batch dialog, or
-`--aruco-crop-margin tag`, leaves the window out: each crop still holds the largest
-allowed tag centred anywhere in the box and the candidates it can be grouped with,
-but pixels near the crop's edge are thresholded with OpenCV's repeated edge pixels.
-On 684 frames of the spring 2021 recordings (22 colonies, each with its own bank),
-this read 10,605 of the 10,607 tags the exact margin read, with the same IDs and
-corners, and lost 2 faint tags that only one to three parameter sets read; tag search
-took 1.17 s a frame instead of 2.48 s. Because reads can differ, a run started with
-one margin does not resume with the other. The exact margin is the default.
+`--aruco-crop-margin tag`, only leaves room for the largest allowed tag centred
+anywhere in the box. Pixels near the crop's edge are then thresholded with OpenCV's
+repeated edge pixels, and candidates just outside the crop are not seen. On 684
+frames of the spring 2021 recordings (22 colonies, each with its own bank), this
+read 10,603 of the 10,607 tags the exact margin read, all with the same IDs, and
+added none; tag search took 0.92 s a frame instead of 2.48 s. It lost 4 faint
+tags. In one of those, a false tag appeared in the same bee's box, so the bee was
+left without a read. Corners moved on 2 tags: one by 0.26 px, and two corners of
+the other by 1.8 and 3.2 px (its centre by 0.87 px). On 60 Raspberry Pi frames all
+164 reads were identical (0.07 s a frame instead of 0.12 s). Because reads can
+differ, a run started with one margin does not resume with the other. The exact
+margin is the default.
 
 See [batch hive masks and exports](docs/hive_exports.md) for the difference between video overlays, per-video summaries, and temporal hive priors.
 
