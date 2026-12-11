@@ -93,7 +93,8 @@ class BeeCropSearchTests(unittest.TestCase):
     def detectors(self, **kwargs):
         kwargs = {'aruco_dicts': ['4x4_50'], 'aruco_params': BANK, 'enable_qr': False,
                   'detection_workers': 4, **kwargs}
-        return MarkerDetector(**kwargs), MarkerDetector(search_bee_crops=True, **kwargs)
+        # The exact margin: these tests check that crops read what the whole frame reads.
+        return MarkerDetector(**kwargs), MarkerDetector(search_bee_crops=True, bee_crop_margin='exact', **kwargs)
 
     def test_crops_find_the_same_markers_as_the_full_frame(self):
         frame, boxes, tags = synthetic_frame()
@@ -150,9 +151,9 @@ class BeeCropSearchTests(unittest.TestCase):
             'maxMarkerPerimeterRate': 0.052808, 'adaptiveThreshWinSizeMin': 3,
             'adaptiveThreshWinSizeMax': 150, 'adaptiveThreshWinSizeStep': 3})
         # 209 px contour: 52.25 px reach + 26.1 nearby + 75 (151 px window) + 3 border + 2.
-        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968), 159)
+        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'exact'), 159)
         params.adaptiveThreshWinSizeMax = 30  # windows 3..30 -> largest 31
-        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968), 99)
+        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'exact'), 99)
 
     def test_tag_margin_leaves_room_for_the_largest_tag_only(self):
         params = MarkerDetector()._create_detector_params({
@@ -164,7 +165,8 @@ class BeeCropSearchTests(unittest.TestCase):
         params.minMarkerDistanceRate = 0.5
         self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'tag'), 58)
         params.minMarkerDistanceRate = 0.125
-        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968), 99)  # exact is the default
+        self.assertEqual(MarkerDetector._bee_crop_padding(params, 3968, 'exact'), 99)
+        self.assertEqual(MarkerDetector(search_bee_crops=True).bee_crop_margin, 'tag')  # the default
         with self.assertRaises(ValueError):
             MarkerDetector(bee_crop_margin='small')
 
@@ -332,10 +334,12 @@ class FullFrameOptionTests(unittest.TestCase):
                 with patch.object(cli, 'load_saved_defaults', return_value=defaults), \
                         patch.object(sys, 'argv', base + extra):
                     self.assertEqual(cli.build_config(cli.parse_args())['aruco_full_frame'], expected)
-        # Runs started either way (or before the option existed) can resume each other.
-        baseline = BatchVideoInferenceWorker({})
-        for value in (False, True):
-            other = BatchVideoInferenceWorker({'aruco_full_frame': value})
+        # Runs started with exact-margin crops or the whole frame (or before either option
+        # existed) can resume each other.
+        baseline = BatchVideoInferenceWorker({'aruco_crop_margin': 'exact'})
+        for config in ({'aruco_crop_margin': 'exact', 'aruco_full_frame': False},
+                       {'aruco_crop_margin': 'exact', 'aruco_full_frame': True}, {'aruco_full_frame': True}):
+            other = BatchVideoInferenceWorker(config)
             self.assertEqual(baseline.config_signature, other.config_signature)
             self.assertEqual(baseline.analysis_config_signature, other.analysis_config_signature)
 
@@ -348,21 +352,26 @@ class FullFrameOptionTests(unittest.TestCase):
             defaults = cli.load_saved_defaults()
             defaults.update({key: None for key in (
                 'bee_model', 'hive_model', 'pollen_model', 'chamber_model', 'tag_map', 'exclude_tags')})
-            defaults['aruco_crop_margin'] = 'exact'
+            defaults['aruco_crop_margin'] = 'tag'
             base = ['cli', '--video', str(video), '--bee-model', str(model), '--output-folder', str(root / 'out')]
-            for extra, expected in (([], 'exact'), (['--aruco-crop-margin', 'tag'], 'tag')):
+            for extra, expected in (([], 'tag'), (['--aruco-crop-margin', 'exact'], 'exact')):
                 with patch.object(cli, 'load_saved_defaults', return_value=defaults), \
                         patch.object(sys, 'argv', base + extra):
                     self.assertEqual(cli.build_config(cli.parse_args())['aruco_crop_margin'], expected)
-        # Exact crops resume runs started before the option existed; the tag margin can change
-        # reads, so it does not, unless the whole frame is searched anyway.
-        baseline = BatchVideoInferenceWorker({})
-        exact = BatchVideoInferenceWorker({'aruco_crop_margin': 'exact'})
-        tag = BatchVideoInferenceWorker({'aruco_crop_margin': 'tag'})
-        full = BatchVideoInferenceWorker({'aruco_crop_margin': 'tag', 'aruco_full_frame': True})
-        self.assertEqual(baseline.analysis_config_signature, exact.analysis_config_signature)
-        self.assertNotEqual(baseline.analysis_config_signature, tag.analysis_config_signature)
-        self.assertEqual(baseline.analysis_config_signature, full.analysis_config_signature)
+        # Every search before the option existed read what the whole frame reads, so only the
+        # exact margin (or the whole frame) resumes those runs. The tag margin, now the default,
+        # can change reads, so it is in the signature even when the config does not name it.
+        def signature(config):
+            return BatchVideoInferenceWorker(config).analysis_config_signature
+
+        default = signature({})
+        self.assertEqual(default, signature({'aruco_crop_margin': 'tag'}))
+        self.assertNotEqual(default, signature({'aruco_crop_margin': 'exact'}))
+        self.assertEqual(signature({'aruco_crop_margin': 'exact'}), signature({'aruco_full_frame': True}))
+        self.assertEqual(signature({'aruco_full_frame': True}),
+                         signature({'aruco_full_frame': True, 'aruco_crop_margin': 'tag'}))
+        self.assertEqual(signature({'enable_aruco': False}),
+                         signature({'enable_aruco': False, 'aruco_crop_margin': 'exact'}))
 
     def test_processor_option(self):
         processor = BatchVideoProcessor(
@@ -370,12 +379,12 @@ class FullFrameOptionTests(unittest.TestCase):
             aruco_dicts=['4x4_50'], aruco_search_bee_crops=False,
             compute_spatial_metrics=False, log_callback=lambda message: None)
         self.assertFalse(processor.marker_detector.search_bee_crops)
-        self.assertEqual(processor.marker_detector.bee_crop_margin, 'exact')
+        self.assertEqual(processor.marker_detector.bee_crop_margin, 'tag')
         processor = BatchVideoProcessor(
             Path('synthetic.mp4'), 'synthetic', None, None, None, None, 0.5, 0.5,
-            aruco_dicts=['4x4_50'], aruco_bee_crop_margin='tag',
+            aruco_dicts=['4x4_50'], aruco_bee_crop_margin='exact',
             compute_spatial_metrics=False, log_callback=lambda message: None)
-        self.assertEqual(processor.marker_detector.bee_crop_margin, 'tag')
+        self.assertEqual(processor.marker_detector.bee_crop_margin, 'exact')
 
 
 if __name__ == '__main__':

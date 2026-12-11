@@ -234,7 +234,7 @@ class BatchVideoProcessor:
                  fps_override: Optional[float] = None,
                  aruco_detection_workers: int = 8,
                  aruco_search_bee_crops: bool = True,
-                 aruco_bee_crop_margin: str = 'exact'):
+                 aruco_bee_crop_margin: str = 'tag'):
         """
         Args:
             video_path: Path to video file
@@ -286,12 +286,13 @@ class BatchVideoProcessor:
             fps_override: Measured source FPS for timing and playback, without resampling.
             aruco_detection_workers: Maximum concurrent ArUco detector calls per frame.
             aruco_search_bee_crops: Search for tags only around each bee's box rather than the
-                whole frame. Finds the same tags, several times faster once the parameter bank
-                caps tag size (the "daily" profile does); False searches the whole frame.
-            aruco_bee_crop_margin: 'exact' pads each bee box by everything a tag read there can
-                depend on, so crops read what the whole frame reads; 'tag' only leaves room for
-                the largest allowed tag: much smaller crops, faster, and a rare borderline read
-                can be lost or its corners move (see MarkerDetector._bee_crop_padding).
+                whole frame: several times faster once the parameter bank caps tag size (the
+                "daily" profile does); False searches the whole frame.
+            aruco_bee_crop_margin: 'tag' (default) only leaves room for the largest allowed tag
+                around each bee box: small crops, fast, and a rare borderline read can be lost or
+                its corners move. 'exact' pads each box by everything a tag read there can depend
+                on, so crops read what the whole frame reads (see
+                MarkerDetector._bee_crop_padding).
         """
         self.fps_override = float(fps_override) if fps_override is not None else None
         if self.fps_override is not None and (not np.isfinite(self.fps_override) or self.fps_override <= 0):

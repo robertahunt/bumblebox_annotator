@@ -496,7 +496,7 @@ class BatchVideoInferenceConfigDialog(QDialog):
 
         self.aruco_crop_margin_combo = QComboBox()
         self.aruco_crop_margin_combo.addItem("Exact (reads what the whole frame reads)", "exact")
-        self.aruco_crop_margin_combo.addItem("Tag size (faster)", "tag")
+        self.aruco_crop_margin_combo.addItem("Tag size (faster, default)", "tag")
         self.aruco_crop_margin_combo.setToolTip(
             "Tags are searched for only around each bee. Exact pads each bee's box by everything a "
             "read can depend on (the largest tag, nearby candidates and half the widest threshold "
@@ -898,7 +898,7 @@ class BatchVideoInferenceConfigDialog(QDialog):
         self.aruco_max_combinations_spin.setValue(self._setting_int("aruco/max_combinations", 750))
         self.aruco_workers_spin.setValue(self._setting_int("aruco/workers", self.aruco_workers_spin.value()))
         self.aruco_detection_workers_spin.setValue(self._setting_int("aruco/detection_workers", self.aruco_detection_workers_spin.value()))
-        margin_index = self.aruco_crop_margin_combo.findData(self._setting_text("aruco/crop_margin", "exact"))
+        margin_index = self.aruco_crop_margin_combo.findData(self._setting_text("aruco/crop_margin", "tag"))
         self.aruco_crop_margin_combo.setCurrentIndex(max(0, margin_index))
         self.aruco_bank_size_spin.setValue(self._setting_int("aruco/bank_size", 5))
         self.aruco_expected_tags_spin.setValue(self._setting_float("aruco/expected_tags", 0.0))

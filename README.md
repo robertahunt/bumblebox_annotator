@@ -102,34 +102,33 @@ are not changed; interactive annotation detection remains serial.
 
 Batch inference looks for tags only around each detected bee, since only a tag
 centred in a bee's box can be assigned to it. Each parameter set searches the box
-plus a margin worked out from that set's largest tag size and threshold window,
-keeps the tags centred in the box, and refines their corners on the full frame.
-That gives the same tags and corners as searching the whole frame: on 112 frames
-of a Raspberry Pi recording there were no differences, and the tag search took
-0.11 s a frame instead of 0.90 s (32-thread Linux computer). On 264 frames of 2021
-recordings the 3,788 reads also matched a whole-frame search exactly. OpenCV's
-decoding of a borderline candidate can depend on where a crop starts, though, so very
-rarely a read differs slightly (one corner by 0.2 px in a later check). Only the "daily"
-optimization profile caps tag size. With another profile, or without
-optimization, tags can be any size, and the whole frame is searched as before.
-`--aruco-full-frame` searches the whole frame anyway; resume treats the two as the
-same configuration.
+plus a margin, keeps the tags centred in the box, and refines their corners on the
+full frame. Only the "daily" optimization profile caps tag size. With another
+profile, or without optimization, tags can be any size, and the whole frame is
+searched as before. `--aruco-full-frame` searches the whole frame anyway.
 
-Most of that margin is half the widest threshold window (75 px for a 151 px window),
-so on crowded frames the crops add up to more than the frame and the search falls
-back to the whole frame. **Crop margin around bees** in the batch dialog, or
-`--aruco-crop-margin tag`, only leaves room for the largest allowed tag centred
+**Crop margin around bees** in the batch dialog (`--aruco-crop-margin`) sets that
+margin. **Tag size**, the default, leaves room for the largest allowed tag centred
 anywhere in the box. Pixels near the crop's edge are then thresholded with OpenCV's
 repeated edge pixels, and candidates just outside the crop are not seen. On 684
-frames of the spring 2021 recordings (22 colonies, each with its own bank), this
-read 10,603 of the 10,607 tags the exact margin read, all with the same IDs, and
-added none; tag search took 0.92 s a frame instead of 2.48 s. It lost 4 faint
-tags. In one of those, a false tag appeared in the same bee's box, so the bee was
-left without a read. Corners moved on 2 tags: one by 0.26 px, and two corners of
-the other by 1.8 and 3.2 px (its centre by 0.87 px). On 60 Raspberry Pi frames all
-164 reads were identical (0.07 s a frame instead of 0.12 s). Because reads can
-differ, a run started with one margin does not resume with the other. The exact
-margin is the default.
+frames of the spring 2021 recordings (22 colonies, each with its own bank), it read
+10,603 of the 10,607 tags the exact margin read, all with the same IDs, and added
+none; tag search took 0.92 s a frame instead of 2.48 s. It lost 4 faint tags. In one
+of those, a false tag appeared in the same bee's box, so the bee was left without a
+read. Corners moved on 2 tags: one by 0.26 px, and two corners of the other by 1.8
+and 3.2 px (its centre by 0.87 px). On 60 Raspberry Pi frames all 164 reads were
+identical (0.07 s a frame instead of 0.12 s).
+
+**Exact** also leaves room for the candidates a tag can be grouped with and half the
+widest threshold window (75 px for a 151 px window), which gives the same tags and
+corners as searching the whole frame: on 112 frames of a Raspberry Pi recording
+there were no differences, and on 264 frames of 2021 recordings the 3,788 reads
+matched exactly. OpenCV's decoding of a borderline candidate can depend on where a
+crop starts, though, so very rarely a read differs slightly (one corner by 0.2 px in
+a later check). On crowded frames exact crops add up to more than the frame, so the
+search falls back to the whole frame. Exact and whole-frame runs resume each other
+and runs from before these options; a run started with the tag margin resumes only
+with the tag margin.
 
 See [batch hive masks and exports](docs/hive_exports.md) for the difference between video overlays, per-video summaries, and temporal hive priors.
 

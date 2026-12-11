@@ -76,7 +76,7 @@ class MarkerDetector:
         debug_folder: Optional[str] = None,
         detection_workers: int = 1,
         search_bee_crops: bool = False,
-        bee_crop_margin: str = 'exact',
+        bee_crop_margin: str = 'tag',
     ):
         """
         Initialize marker detector.
@@ -94,9 +94,9 @@ class MarkerDetector:
                 box instead of the whole frame; falls back to the full frame when crops would
                 not be smaller.
             bee_crop_margin: How far bee crops extend past the box (see _bee_crop_padding).
-                'exact' finds the same markers as a full-frame search. 'tag' only leaves room
-                for the largest allowed tag, so crops are smaller and faster, but a borderline
-                read near a crop's edge can be lost or land slightly differently.
+                'tag' (default) only leaves room for the largest allowed tag, so crops are small
+                and fast, but a borderline read near a crop's edge can be lost or land slightly
+                differently. 'exact' finds the same markers as a full-frame search.
         """
         if bee_crop_margin not in self.BEE_CROP_MARGINS:
             raise ValueError(f'bee_crop_margin must be one of {self.BEE_CROP_MARGINS}')
@@ -238,7 +238,7 @@ class MarkerDetector:
                 executor.shutdown(wait=True, cancel_futures=True)
 
     @staticmethod
-    def _bee_crop_padding(detector_params, frame_max: int, margin: str = 'exact') -> int:
+    def _bee_crop_padding(detector_params, frame_max: int, margin: str) -> int:
         """Pixels a bee crop extends past the bee's box.
 
         'exact': every pixel that detecting a marker centred in the box can depend on.
