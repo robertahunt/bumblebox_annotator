@@ -33,8 +33,8 @@ class KeypointSettingsDialog(QDialog):
 
         intro = QLabel(
             'Keypoints are optional landmarks on each bee, such as the head, thorax,<br>'
-            'abdomen tip, antenna tips and leg tips, saved with the bee\'s mask.<br>'
-            'Projects that leave this off are unchanged.')
+            'abdomen tip, antenna tips, leg joints and leg tips, saved with the<br>'
+            'bee\'s mask. Projects that leave this off are unchanged.')
         layout.addWidget(intro)
 
         self.enabled_checkbox = QCheckBox('Use keypoints in this project')
@@ -48,7 +48,9 @@ class KeypointSettingsDialog(QDialog):
 
         self.names_edit = QPlainTextEdit('\n'.join(config.names))
         line = self.names_edit.fontMetrics().lineSpacing()
-        self.names_edit.setMinimumHeight(line * len(kp.DEFAULT_KEYPOINT_NAMES) + 12)
+        # The list scrolls: showing every default point at once would make the dialog taller
+        # than most screens.
+        self.names_edit.setMinimumHeight(line * min(len(kp.DEFAULT_KEYPOINT_NAMES), 11) + 12)
         self.names_edit.setToolTip('One keypoint per line, in the order you will usually click them')
         form.addRow('Keypoints:', self.names_edit)
         names_help = QLabel('One per line, in clicking order.<br>'
@@ -69,7 +71,9 @@ class KeypointSettingsDialog(QDialog):
         self._refresh_marker_choices(selected=config.marker_keypoint)
 
         self.defaults_btn = QPushButton('Restore Bee Defaults')
-        self.defaults_btn.setToolTip(', '.join(kp.DEFAULT_KEYPOINT_NAMES))
+        self.defaults_btn.setToolTip(
+            f'{len(kp.DEFAULT_KEYPOINT_NAMES)} points: head, thorax, abdomen tip, both antenna tips,\n'
+            'and for each leg the femur-tibia joint, the tibia-tarsus joint and the tip')
         self.defaults_btn.clicked.connect(self.restore_defaults)
         layout.addWidget(self.defaults_btn)
 

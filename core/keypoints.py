@@ -25,17 +25,34 @@ UNLABELLED = 0
 PROJECT_KEY = 'keypoints'
 INSTANCE_KEY = 'keypoints'
 # Body axis first (the thorax usually comes from the ArUco tag), then once around the bee:
-# left antenna, left legs front to back, right legs back to front, right antenna. Points that
-# aren't visible are skipped. Left and right are the bee's own left and right.
-LEG_TIPS = tuple(f'{side}_{leg}_leg_tip' for side, legs in (('left', ('front', 'mid', 'hind')),
-                                                           ('right', ('hind', 'mid', 'front')))
-                 for leg in legs)
-DEFAULT_KEYPOINT_NAMES = ('head', 'thorax', 'abdomen_tip', 'left_antenna_tip', *LEG_TIPS,
-                          'right_antenna_tip')
-DEFAULT_EDGES = (('head', 'thorax'), ('thorax', 'abdomen_tip'),
-                 ('head', 'left_antenna_tip'), ('head', 'right_antenna_tip'),
-                 *(('thorax', leg) for leg in LEG_TIPS))
+# left antenna, left legs front to back, right legs back to front, right antenna. Each leg goes
+# from the body outwards: the femur-tibia joint, the tibia-tarsus joint, then the tip. Points
+# that aren't visible are skipped. Left and right are the bee's own left and right.
+LEG_POINTS = ('femur_tibia_joint', 'tibia_tarsus_joint', 'leg_tip')
+LEG_CHAINS = tuple(tuple(f'{side}_{leg}_{point}' for point in LEG_POINTS)
+                   for side, legs in (('left', ('front', 'mid', 'hind')),
+                                      ('right', ('hind', 'mid', 'front')))
+                   for leg in legs)
+DEFAULT_KEYPOINT_NAMES = ('head', 'thorax', 'abdomen_tip', 'left_antenna_tip',
+                          *(name for chain in LEG_CHAINS for name in chain), 'right_antenna_tip')
+BODY_EDGES = (('head', 'thorax'), ('thorax', 'abdomen_tip'),
+              ('head', 'left_antenna_tip'), ('head', 'right_antenna_tip'))
 CONFIG_VERSION = 1
+
+
+def default_edges(names):
+    """Default lines between the keypoints in ``names``.
+
+    A leg is joined from the thorax outwards through whichever of its points are defined, so
+    a list with leg tips but no leg joints still gets its thorax-tip lines.
+    """
+    edges = [(a, b) for a, b in BODY_EDGES if a in names and b in names]
+    for chain in LEG_CHAINS:
+        points = [name for name in chain if name in names]
+        if 'thorax' in names:
+            points.insert(0, 'thorax')
+        edges.extend(zip(points, points[1:]))
+    return tuple(edges)
 
 
 def symmetric_pairs(names):
@@ -72,8 +89,7 @@ class KeypointConfig:
             raise ValueError('A keypoint configuration needs at least one keypoint.')
         if len(set(names)) != len(names):
             raise ValueError('Keypoint names must be unique.')
-        source = self.edges if self.edges is not None else tuple(
-            (a, b) for a, b in DEFAULT_EDGES if a in names and b in names)
+        source = self.edges if self.edges is not None else default_edges(names)
         edges = []
         for edge in source:
             a, b = (_clean_name(n) for n in edge)

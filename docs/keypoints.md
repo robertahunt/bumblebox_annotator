@@ -1,7 +1,7 @@
 # Keypoints (optional)
 
-Keypoints are landmarks on each bee, such as head, thorax, abdomen tip, antenna tips and leg tips.
-They are saved with the bee's mask and exported to COCO. They are **off by default**. A project
+Keypoints are landmarks on each bee, such as head, thorax, abdomen tip, antenna tips, leg joints
+and leg tips. They are saved with the bee's mask and exported to COCO. They are **off by default**. A project
 that never turns them on looks and behaves exactly as before.
 
 This is phase 1 of the SLEAP plan: placing keypoints by hand. It needs no extra packages.
@@ -13,21 +13,40 @@ the app, come later.
 **Project > Keypoints...** opens the settings:
 
 - **Use keypoints in this project:** the on/off switch.
-- **Keypoints (in order):** one name per line, in clicking order. The default has 11 points:
+- **Keypoints (in order):** one name per line, in clicking order. The default has 23 points:
   the body axis first (`head`, `thorax`, `abdomen_tip`), then once around the bee:
-  `left_antenna_tip`, `left_front_leg_tip`, `left_mid_leg_tip`, `left_hind_leg_tip`,
-  `right_hind_leg_tip`, `right_mid_leg_tip`, `right_front_leg_tip`, `right_antenna_tip`.
-  Antennae and legs are often hidden; skip those (right-click). A leg tip is the end of the
-  leg, where it meets the surface. Use letters, digits and underscores.
+  `left_antenna_tip`, the left front, mid and hind legs, the right hind, mid and front legs,
+  and `right_antenna_tip`. Each leg has three points, clicked from the body outwards, for
+  example `left_front_femur_tibia_joint`, `left_front_tibia_tarsus_joint`,
+  `left_front_leg_tip` (see **Leg points** below).
+  Antennae and legs are often hidden; skip those (right-click). Use letters, digits and
+  underscores.
   **Left and right are the bee's own left and right**, not the image's. Names that start
   with `left_` and `right_` are recorded as mirror pairs (`symmetries`), which pose tools
   such as SLEAP use to swap the two sides when they flip images during training.
   **Restore Bee Defaults** puts the default list back. A project keeps the list it was
-  saved with, so a project set up with the earlier five-point default (no legs) gets the
-  leg tips only when you press this and save.
+  saved with, so a project set up with an earlier default (five points with no legs, or 11
+  points with leg tips only) gets the newer points only when you press this and save.
 - **Skeleton lines:** pairs to connect on screen and in the COCO skeleton, for example
-  `head-thorax, thorax-abdomen_tip, head-left_antenna_tip, thorax-left_front_leg_tip`. The
-  default joins the head to each antenna tip and the thorax to each leg tip.
+  `head-thorax, thorax-abdomen_tip, head-left_antenna_tip`. The default joins the head to
+  each antenna tip, and runs along each leg: thorax to femur-tibia joint to tibia-tarsus
+  joint to leg tip. A list with leg tips but no leg joints joins the thorax to each tip.
+
+### Leg points
+
+A bee's leg, from the body outwards, is the coxa and trochanter (under the body, not
+labelled), the femur, the tibia, and the tarsus. From above, the tibia is usually the thick,
+dark segment that stands out most. The two joints are its two ends:
+
+| Keypoint | Where to click |
+|---|---|
+| `..._femur_tibia_joint` | The bend where the femur meets the tibia: the end of the thick tibia nearer the body. It is usually the part of the leg that sticks out furthest to the side. |
+| `..._tibia_tarsus_joint` | Where the tibia meets the tarsus (its first segment, the basitarsus): the end of the thick tibia further from the body, where the leg narrows. |
+| `..._leg_tip` | The end of the tarsus, where the leg meets the surface. |
+
+The joints are usually easier to see than the tip, which thins to a faint line. Label the
+joints you can see even when the tip is hidden, and skip a joint that is under the body or
+another bee.
 - **Fill from ArUco tag:** the keypoint that **Thorax from ArUco Tags** sets to each tag's
   centre. The default is `thorax`.
 

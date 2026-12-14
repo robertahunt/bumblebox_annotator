@@ -26,32 +26,48 @@ class KeypointModelTests(unittest.TestCase):
         config = kp.default_config()
         info = {'name': 'p', kp.PROJECT_KEY: config.to_dict()}
         loaded = kp.config_from_project_info(info)
-        self.assertEqual(loaded.names, (
-            'head', 'thorax', 'abdomen_tip', 'left_antenna_tip',
-            'left_front_leg_tip', 'left_mid_leg_tip', 'left_hind_leg_tip',
-            'right_hind_leg_tip', 'right_mid_leg_tip', 'right_front_leg_tip', 'right_antenna_tip'))
-        legs = [n for n in loaded.names if n.endswith('_leg_tip')]
-        self.assertEqual(loaded.edges, (('head', 'thorax'), ('thorax', 'abdomen_tip'),
-                                        ('head', 'left_antenna_tip'), ('head', 'right_antenna_tip'),
-                                        *(('thorax', leg) for leg in legs)))
+        # Each leg from the body outwards: femur-tibia joint, tibia-tarsus joint, tip.
+        legs = [tuple(f'{leg}_{point}' for point in ('femur_tibia_joint', 'tibia_tarsus_joint', 'leg_tip'))
+                for leg in ('left_front', 'left_mid', 'left_hind', 'right_hind', 'right_mid', 'right_front')]
+        self.assertEqual(loaded.names, ('head', 'thorax', 'abdomen_tip', 'left_antenna_tip',
+                                        *(name for leg in legs for name in leg), 'right_antenna_tip'))
+        self.assertEqual(len(loaded.names), 23)
+        self.assertEqual(loaded.names[4:7], ('left_front_femur_tibia_joint', 'left_front_tibia_tarsus_joint',
+                                             'left_front_leg_tip'))
+        body = (('head', 'thorax'), ('thorax', 'abdomen_tip'),
+                ('head', 'left_antenna_tip'), ('head', 'right_antenna_tip'))
+        self.assertEqual(loaded.edges, (*body, *(edge for upper, lower, tip in legs
+                                                 for edge in (('thorax', upper), (upper, lower), (lower, tip)))))
         self.assertEqual(loaded.marker_keypoint, 'thorax')
         self.assertEqual(loaded.coco_category_fields()['skeleton'],
-                         [[1, 2], [2, 3], [1, 4], [1, 11], [2, 5], [2, 6], [2, 7], [2, 8], [2, 9], [2, 10]])
-        pairs = (('left_antenna_tip', 'right_antenna_tip'), ('left_front_leg_tip', 'right_front_leg_tip'),
-                 ('left_mid_leg_tip', 'right_mid_leg_tip'), ('left_hind_leg_tip', 'right_hind_leg_tip'))
+                         [[1, 2], [2, 3], [1, 4], [1, 23],
+                          [2, 5], [5, 6], [6, 7], [2, 8], [8, 9], [9, 10], [2, 11], [11, 12], [12, 13],
+                          [2, 14], [14, 15], [15, 16], [2, 17], [17, 18], [18, 19], [2, 20], [20, 21], [21, 22]])
+        pairs = (('left_antenna_tip', 'right_antenna_tip'),
+                 *((f'left_{leg}_{point}', f'right_{leg}_{point}') for leg in ('front', 'mid', 'hind')
+                   for point in ('femur_tibia_joint', 'tibia_tarsus_joint', 'leg_tip')))
         self.assertEqual(loaded.symmetries, pairs)
         self.assertEqual(config.to_dict()['symmetries'], [list(p) for p in pairs])
-        # Projects saved with the earlier five-point default keep their list.
+        # Projects saved with an earlier default keep their list: five points with no legs...
         five = kp.KeypointConfig(names=('head', 'thorax', 'abdomen_tip', 'left_antenna_tip', 'right_antenna_tip'))
         self.assertEqual(kp.config_from_project_info({kp.PROJECT_KEY: five.to_dict()}).names, five.names)
-        self.assertEqual(five.edges, (('head', 'thorax'), ('thorax', 'abdomen_tip'),
-                                      ('head', 'left_antenna_tip'), ('head', 'right_antenna_tip')))
+        self.assertEqual(five.edges, body)
+        # ...or eleven with leg tips only, which stay joined to the thorax.
+        eleven = kp.KeypointConfig(names=('head', 'thorax', 'abdomen_tip', 'left_antenna_tip',
+                                          *(leg[-1] for leg in legs), 'right_antenna_tip'))
+        self.assertEqual(kp.config_from_project_info({kp.PROJECT_KEY: eleven.to_dict()}).names, eleven.names)
+        self.assertEqual(eleven.edges, (*body, *(('thorax', leg[-1]) for leg in legs)))
 
     def test_unspecified_lines_use_defaults_between_defined_keypoints_only(self):
         self.assertEqual(kp.KeypointConfig(names=('head', 'thorax', 'sting')).edges, (('head', 'thorax'),))
         self.assertEqual(kp.KeypointConfig(names=('head', 'thorax'), edges=()).edges, ())
         loaded = kp.KeypointConfig.from_dict({'names': ['head', 'left_antenna_tip']})
         self.assertEqual(loaded.edges, (('head', 'left_antenna_tip'),))
+        # A leg is joined through whichever of its points exist, with or without a thorax.
+        self.assertEqual(kp.KeypointConfig(names=('thorax', 'left_mid_tibia_tarsus_joint', 'left_mid_leg_tip')).edges,
+                         (('thorax', 'left_mid_tibia_tarsus_joint'), ('left_mid_tibia_tarsus_joint', 'left_mid_leg_tip')))
+        self.assertEqual(kp.KeypointConfig(names=('head', 'left_mid_femur_tibia_joint', 'left_mid_leg_tip')).edges,
+                         (('left_mid_femur_tibia_joint', 'left_mid_leg_tip'),))
 
     def test_symmetric_pairs_need_both_sides(self):
         self.assertEqual(kp.symmetric_pairs(('head', 'left_antenna_tip')), ())
