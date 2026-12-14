@@ -24,35 +24,58 @@ UNLABELLED = 0
 
 PROJECT_KEY = 'keypoints'
 INSTANCE_KEY = 'keypoints'
-# Body axis first (the thorax usually comes from the ArUco tag), then once around the bee:
-# left antenna, left legs front to back, right legs back to front, right antenna. Each leg goes
-# from the body outwards: the femur-tibia joint, the tibia-tarsus joint, then the tip. Points
-# that aren't visible are skipped. Left and right are the bee's own left and right.
-LEG_POINTS = ('femur_tibia_joint', 'tibia_tarsus_joint', 'leg_tip')
+# Body axis first (the thorax usually comes from the ArUco tag; the thorax-abdomen joint is the
+# petiole, where the body bends), then once around the bee: left antenna, left legs front to
+# back, right legs back to front, right antenna. Each leg goes from the body outwards: the
+# femur-tibia joint, the tibia-tarsus joint, then the tip of the tarsus. Points that aren't
+# visible are skipped. Left and right are the bee's own left and right.
+BODY_AXIS = ('head', 'thorax', 'thorax_abdomen_joint', 'abdomen_tip')
+ANTENNA_TIPS = ('left_antenna_tip', 'right_antenna_tip')
+LEG_POINTS = ('femur_tibia_joint', 'tibia_tarsus_joint', 'tarsus_tip')
 LEG_CHAINS = tuple(tuple(f'{side}_{leg}_{point}' for point in LEG_POINTS)
                    for side, legs in (('left', ('front', 'mid', 'hind')),
                                       ('right', ('hind', 'mid', 'front')))
                    for leg in legs)
-DEFAULT_KEYPOINT_NAMES = ('head', 'thorax', 'abdomen_tip', 'left_antenna_tip',
-                          *(name for chain in LEG_CHAINS for name in chain), 'right_antenna_tip')
-BODY_EDGES = (('head', 'thorax'), ('thorax', 'abdomen_tip'),
-              ('head', 'left_antenna_tip'), ('head', 'right_antenna_tip'))
+DEFAULT_KEYPOINT_NAMES = (*BODY_AXIS, ANTENNA_TIPS[0],
+                          *(name for chain in LEG_CHAINS for name in chain), ANTENNA_TIPS[1])
+# Earlier name of a default keypoint -> its current name. A project keeps the names it was
+# saved with. Once its list uses the current name, points saved under the earlier name are
+# read as that keypoint (``with_current_names``), so labelled points survive the rename.
+EARLIER_NAMES = {chain[-1].replace('_tarsus_tip', '_leg_tip'): chain[-1] for chain in LEG_CHAINS}
 CONFIG_VERSION = 1
 
 
 def default_edges(names):
     """Default lines between the keypoints in ``names``.
 
-    A leg is joined from the thorax outwards through whichever of its points are defined, so
-    a list with leg tips but no leg joints still gets its thorax-tip lines.
+    The body axis and each leg are joined through whichever of their points are defined, a
+    leg starting from the thorax. So a list without the thorax-abdomen joint joins the thorax
+    to the abdomen tip, and one with leg tips but no leg joints joins the thorax to each tip.
     """
-    edges = [(a, b) for a, b in BODY_EDGES if a in names and b in names]
+    earlier = {current: old for old, current in EARLIER_NAMES.items()}
+    axis = [name for name in BODY_AXIS if name in names]
+    edges = list(zip(axis, axis[1:]))
+    edges.extend(('head', tip) for tip in ANTENNA_TIPS if 'head' in names and tip in names)
     for chain in LEG_CHAINS:
-        points = [name for name in chain if name in names]
+        points = [name if name in names else earlier.get(name) for name in chain]
+        points = [name for name in points if name in names]
         if 'thorax' in names:
             points.insert(0, 'thorax')
         edges.extend(zip(points, points[1:]))
     return tuple(edges)
+
+
+def with_current_names(points, names):
+    """``points`` (name -> point) with earlier keypoint names read as the current ones.
+
+    Only where the list ``names`` has the current name and not the earlier one, and the
+    current name has no point of its own. Everything else is returned unchanged.
+    """
+    renamed = {old: current for old, current in EARLIER_NAMES.items()
+               if old in points and current in names and old not in names and current not in points}
+    if not renamed:
+        return points
+    return {renamed.get(name, name): point for name, point in points.items()}
 
 
 def symmetric_pairs(names):
@@ -263,8 +286,12 @@ def normalize_point(value):
     return [x, y, v]
 
 
-def get_keypoints(metadata):
-    """Clean copy of an instance's labelled keypoints (``{}`` when none)."""
+def get_keypoints(metadata, names=None):
+    """Clean copy of an instance's labelled keypoints (``{}`` when none).
+
+    With the project's keypoint ``names``, points saved under an earlier name of a keypoint
+    in that list are returned under its current name (see ``with_current_names``).
+    """
     raw = (metadata or {}).get(INSTANCE_KEY)
     if not isinstance(raw, dict):
         return {}
@@ -273,7 +300,7 @@ def get_keypoints(metadata):
         point = normalize_point(value)
         if point is not None:
             out[str(name)] = point
-    return out
+    return with_current_names(out, names) if names else out
 
 
 def set_keypoints(metadata, keypoints):
@@ -389,7 +416,7 @@ def coco_add_instance_keypoints(coco_ann, ann, config):
     """
     if config is None or ann.get('category', 'bee') != config.category:
         return coco_ann
-    flat, count = coco_keypoints(get_keypoints(ann), config.names)
+    flat, count = coco_keypoints(get_keypoints(ann, config.names), config.names)
     coco_ann['keypoints'] = flat
     coco_ann['num_keypoints'] = count
     return coco_ann

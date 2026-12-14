@@ -22,52 +22,105 @@ BODY = kp.KeypointConfig(names=('head', 'thorax', 'abdomen_tip'),
 
 
 class KeypointModelTests(unittest.TestCase):
+    LEGS = ('left_front', 'left_mid', 'left_hind', 'right_hind', 'right_mid', 'right_front')
+    ANTENNAE = (('head', 'left_antenna_tip'), ('head', 'right_antenna_tip'))
+
+    @staticmethod
+    def leg_lines(legs):
+        return tuple(edge for upper, lower, tip in legs
+                     for edge in (('thorax', upper), (upper, lower), (lower, tip)))
+
     def test_default_config_round_trips_through_project_info(self):
         config = kp.default_config()
         info = {'name': 'p', kp.PROJECT_KEY: config.to_dict()}
         loaded = kp.config_from_project_info(info)
-        # Each leg from the body outwards: femur-tibia joint, tibia-tarsus joint, tip.
-        legs = [tuple(f'{leg}_{point}' for point in ('femur_tibia_joint', 'tibia_tarsus_joint', 'leg_tip'))
-                for leg in ('left_front', 'left_mid', 'left_hind', 'right_hind', 'right_mid', 'right_front')]
-        self.assertEqual(loaded.names, ('head', 'thorax', 'abdomen_tip', 'left_antenna_tip',
+        # Each leg from the body outwards: femur-tibia joint, tibia-tarsus joint, tarsus tip.
+        legs = [tuple(f'{leg}_{point}' for point in ('femur_tibia_joint', 'tibia_tarsus_joint', 'tarsus_tip'))
+                for leg in self.LEGS]
+        self.assertEqual(loaded.names, ('head', 'thorax', 'thorax_abdomen_joint', 'abdomen_tip', 'left_antenna_tip',
                                         *(name for leg in legs for name in leg), 'right_antenna_tip'))
-        self.assertEqual(len(loaded.names), 23)
-        self.assertEqual(loaded.names[4:7], ('left_front_femur_tibia_joint', 'left_front_tibia_tarsus_joint',
-                                             'left_front_leg_tip'))
-        body = (('head', 'thorax'), ('thorax', 'abdomen_tip'),
-                ('head', 'left_antenna_tip'), ('head', 'right_antenna_tip'))
-        self.assertEqual(loaded.edges, (*body, *(edge for upper, lower, tip in legs
-                                                 for edge in (('thorax', upper), (upper, lower), (lower, tip)))))
+        self.assertEqual(len(loaded.names), 24)
+        self.assertEqual(loaded.names[5:8], ('left_front_femur_tibia_joint', 'left_front_tibia_tarsus_joint',
+                                             'left_front_tarsus_tip'))
+        self.assertEqual(loaded.edges, (('head', 'thorax'), ('thorax', 'thorax_abdomen_joint'),
+                                        ('thorax_abdomen_joint', 'abdomen_tip'), *self.ANTENNAE,
+                                        *self.leg_lines(legs)))
         self.assertEqual(loaded.marker_keypoint, 'thorax')
         self.assertEqual(loaded.coco_category_fields()['skeleton'],
-                         [[1, 2], [2, 3], [1, 4], [1, 23],
-                          [2, 5], [5, 6], [6, 7], [2, 8], [8, 9], [9, 10], [2, 11], [11, 12], [12, 13],
-                          [2, 14], [14, 15], [15, 16], [2, 17], [17, 18], [18, 19], [2, 20], [20, 21], [21, 22]])
+                         [[1, 2], [2, 3], [3, 4], [1, 5], [1, 24],
+                          [2, 6], [6, 7], [7, 8], [2, 9], [9, 10], [10, 11], [2, 12], [12, 13], [13, 14],
+                          [2, 15], [15, 16], [16, 17], [2, 18], [18, 19], [19, 20], [2, 21], [21, 22], [22, 23]])
         pairs = (('left_antenna_tip', 'right_antenna_tip'),
                  *((f'left_{leg}_{point}', f'right_{leg}_{point}') for leg in ('front', 'mid', 'hind')
-                   for point in ('femur_tibia_joint', 'tibia_tarsus_joint', 'leg_tip')))
+                   for point in ('femur_tibia_joint', 'tibia_tarsus_joint', 'tarsus_tip')))
         self.assertEqual(loaded.symmetries, pairs)
         self.assertEqual(config.to_dict()['symmetries'], [list(p) for p in pairs])
-        # Projects saved with an earlier default keep their list: five points with no legs...
-        five = kp.KeypointConfig(names=('head', 'thorax', 'abdomen_tip', 'left_antenna_tip', 'right_antenna_tip'))
-        self.assertEqual(kp.config_from_project_info({kp.PROJECT_KEY: five.to_dict()}).names, five.names)
-        self.assertEqual(five.edges, body)
-        # ...or eleven with leg tips only, which stay joined to the thorax.
-        eleven = kp.KeypointConfig(names=('head', 'thorax', 'abdomen_tip', 'left_antenna_tip',
-                                          *(leg[-1] for leg in legs), 'right_antenna_tip'))
-        self.assertEqual(kp.config_from_project_info({kp.PROJECT_KEY: eleven.to_dict()}).names, eleven.names)
-        self.assertEqual(eleven.edges, (*body, *(('thorax', leg[-1]) for leg in legs)))
+
+    def test_projects_saved_with_an_earlier_default_keep_their_list_and_lines(self):
+        body = ('head', 'thorax', 'abdomen_tip', 'left_antenna_tip')
+        lines = (('head', 'thorax'), ('thorax', 'abdomen_tip'), *self.ANTENNAE)
+        tips = [f'{leg}_leg_tip' for leg in self.LEGS]
+        legs = [(f'{leg}_femur_tibia_joint', f'{leg}_tibia_tarsus_joint', f'{leg}_leg_tip') for leg in self.LEGS]
+        five = kp.KeypointConfig(names=(*body, 'right_antenna_tip'))  # no legs
+        eleven = kp.KeypointConfig(names=(*body, *tips, 'right_antenna_tip'))  # leg tips only
+        twenty_three = kp.KeypointConfig(  # leg joints, tips still called leg_tip
+            names=(*body, *(name for leg in legs for name in leg), 'right_antenna_tip'))
+        for config in (five, eleven, twenty_three):
+            self.assertEqual(kp.config_from_project_info({kp.PROJECT_KEY: config.to_dict()}).names, config.names)
+        self.assertEqual(five.edges, lines)
+        self.assertEqual(eleven.edges, (*lines, *(('thorax', tip) for tip in tips)))
+        self.assertEqual(twenty_three.edges, (*lines, *self.leg_lines(legs)))
 
     def test_unspecified_lines_use_defaults_between_defined_keypoints_only(self):
         self.assertEqual(kp.KeypointConfig(names=('head', 'thorax', 'sting')).edges, (('head', 'thorax'),))
         self.assertEqual(kp.KeypointConfig(names=('head', 'thorax'), edges=()).edges, ())
         loaded = kp.KeypointConfig.from_dict({'names': ['head', 'left_antenna_tip']})
         self.assertEqual(loaded.edges, (('head', 'left_antenna_tip'),))
-        # A leg is joined through whichever of its points exist, with or without a thorax.
-        self.assertEqual(kp.KeypointConfig(names=('thorax', 'left_mid_tibia_tarsus_joint', 'left_mid_leg_tip')).edges,
-                         (('thorax', 'left_mid_tibia_tarsus_joint'), ('left_mid_tibia_tarsus_joint', 'left_mid_leg_tip')))
-        self.assertEqual(kp.KeypointConfig(names=('head', 'left_mid_femur_tibia_joint', 'left_mid_leg_tip')).edges,
-                         (('left_mid_femur_tibia_joint', 'left_mid_leg_tip'),))
+        # The body axis and each leg are joined through whichever of their points exist.
+        self.assertEqual(kp.KeypointConfig(names=('abdomen_tip', 'thorax_abdomen_joint', 'head')).edges,
+                         (('head', 'thorax_abdomen_joint'), ('thorax_abdomen_joint', 'abdomen_tip')))
+        self.assertEqual(kp.KeypointConfig(names=('thorax', 'left_mid_tibia_tarsus_joint', 'left_mid_tarsus_tip')).edges,
+                         (('thorax', 'left_mid_tibia_tarsus_joint'),
+                          ('left_mid_tibia_tarsus_joint', 'left_mid_tarsus_tip')))
+        self.assertEqual(kp.KeypointConfig(names=('head', 'left_mid_femur_tibia_joint', 'left_mid_tarsus_tip')).edges,
+                         (('left_mid_femur_tibia_joint', 'left_mid_tarsus_tip'),))
+
+    def test_points_saved_under_an_earlier_name_are_read_under_the_current_one(self):
+        current = kp.DEFAULT_KEYPOINT_NAMES
+        meta = {'category': 'bee', 'keypoints': {'head': [1, 2, 2], 'left_front_leg_tip': [3, 4, 2],
+                                                 'right_mid_leg_tip': [5, 6, 1]}}
+        self.assertEqual(kp.get_keypoints(meta, current),
+                         {'head': [1.0, 2.0, 2], 'left_front_tarsus_tip': [3.0, 4.0, 2],
+                          'right_mid_tarsus_tip': [5.0, 6.0, 1]})
+        # Nothing is renamed without the project's list, or in a project that still uses the earlier name.
+        earlier = ('head', 'left_front_leg_tip', 'right_mid_leg_tip')
+        for names in (None, earlier, (*earlier, 'left_front_tarsus_tip')):
+            self.assertEqual(sorted(kp.get_keypoints(meta, names)), ['head', 'left_front_leg_tip', 'right_mid_leg_tip'])
+        # A point already placed under the current name wins; the earlier one stays as it is.
+        both = {'keypoints': {'left_front_leg_tip': [3, 4, 2], 'left_front_tarsus_tip': [7, 8, 2]}}
+        self.assertEqual(kp.get_keypoints(both, current),
+                         {'left_front_leg_tip': [3.0, 4.0, 2], 'left_front_tarsus_tip': [7.0, 8.0, 2]})
+        # COCO export fills the current name's slot.
+        coco = kp.coco_add_instance_keypoints({}, meta, kp.default_config())
+        slot = current.index('left_front_tarsus_tip') * 3
+        self.assertEqual(coco['keypoints'][slot:slot + 3], [3.0, 4.0, 2])
+        self.assertEqual(coco['num_keypoints'], 3)
+
+    def test_finished_keypoint_evidence_is_the_same_under_either_name(self):
+        from core.annotation_work import _keypoint_evidence
+
+        class Source:
+            def __init__(self, points):
+                self.rows = [{'mask_id': 1, 'keypoints': points}]
+
+            def json(self, name, default):
+                return self.rows
+
+        policy = {'category': 'bee', 'names': list(kp.DEFAULT_KEYPOINT_NAMES)}
+        saved_earlier = _keypoint_evidence(Source({'left_front_leg_tip': [3, 4, 2]}), 'frame.json', policy)
+        rewritten = _keypoint_evidence(Source({'left_front_tarsus_tip': [3, 4, 2]}), 'frame.json', policy)
+        self.assertEqual(saved_earlier, rewritten)  # rewriting a frame with the new name changes nothing
+        self.assertEqual(saved_earlier[1], 1)
 
     def test_symmetric_pairs_need_both_sides(self):
         self.assertEqual(kp.symmetric_pairs(('head', 'left_antenna_tip')), ())
@@ -483,6 +536,17 @@ class KeypointCanvasTests(unittest.TestCase):
         self.assertEqual(layer.target_id, 0)
         self.assertEqual(layer.undo_stack, [])
         self.assertEqual(layer.items, [])
+
+
+    def test_earlier_point_names_show_and_save_under_the_current_name(self):
+        canvas = self.make_canvas()
+        layer = canvas.keypoint_layer
+        canvas.annotation_metadata[1]['keypoints'] = {'left_front_leg_tip': [30.0, 40.0, 2]}
+        layer.set_config(kp.default_config())
+        self.assertEqual(layer.keypoints_for(1), {'left_front_tarsus_tip': [30.0, 40.0, 2]})
+        self.assertEqual(layer.labelled_instance_count(), 2)  # this bee, and bee 2 with its head
+        layer._store({1: kp.with_point(layer.keypoints_for(1), 'head', 32, 38)})  # any edit of the bee
+        self.assertEqual(sorted(canvas.annotation_metadata[1]['keypoints']), ['head', 'left_front_tarsus_tip'])
 
 
 class KeypointToolbarTests(unittest.TestCase):

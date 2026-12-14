@@ -72,8 +72,9 @@ class KeypointSettingsDialog(QDialog):
 
         self.defaults_btn = QPushButton('Restore Bee Defaults')
         self.defaults_btn.setToolTip(
-            f'{len(kp.DEFAULT_KEYPOINT_NAMES)} points: head, thorax, abdomen tip, both antenna tips,\n'
-            'and for each leg the femur-tibia joint, the tibia-tarsus joint and the tip')
+            f'{len(kp.DEFAULT_KEYPOINT_NAMES)} points: head, thorax, thorax-abdomen joint, abdomen tip,\n'
+            'both antenna tips, and for each leg the femur-tibia joint,\n'
+            'the tibia-tarsus joint and the tarsus tip')
         self.defaults_btn.clicked.connect(self.restore_defaults)
         layout.addWidget(self.defaults_btn)
 

@@ -174,7 +174,7 @@ class KeypointLayer(QObject):
         return self.canvas.annotation_metadata.get(instance_id)
 
     def keypoints_for(self, instance_id):
-        return kp.get_keypoints(self._metadata(instance_id))
+        return kp.get_keypoints(self._metadata(instance_id), self.names)
 
     def _is_target_category(self, metadata):
         return bool(metadata) and metadata.get('category', 'bee') == self.config.category
@@ -189,7 +189,7 @@ class KeypointLayer(QObject):
                 continue
             if not self.canvas.is_annotation_instance_visible(instance_id, self.config.category):
                 continue
-            points = kp.get_keypoints(metadata)
+            points = kp.get_keypoints(metadata, self.names)
             if points:
                 out[instance_id] = points
         return out
@@ -204,7 +204,7 @@ class KeypointLayer(QObject):
             metadata = self._metadata(instance_id)
             if metadata is None:
                 continue
-            before = kp.get_keypoints(metadata)
+            before = kp.get_keypoints(metadata, self.names)
             after = kp.set_keypoints(metadata, new_points)
             if before != after:
                 step.append((instance_id, before, after))
@@ -358,7 +358,7 @@ class KeypointLayer(QObject):
             if not self._is_target_category(metadata):
                 continue
             center = kp.marker_center(metadata)
-            points = kp.get_keypoints(metadata)
+            points = kp.get_keypoints(metadata, self.names)
             if center is None or (only_missing and name in points):
                 continue
             changes[instance_id] = kp.with_point(points, name, center[0], center[1], kp.VISIBLE)
@@ -376,14 +376,14 @@ class KeypointLayer(QObject):
         return sum(
             1 for m in self.canvas.annotation_metadata.values()
             if self._is_target_category(m) and kp.marker_center(m) is not None
-            and name not in kp.get_keypoints(m)
+            and name not in kp.get_keypoints(m, self.names)
         )
 
     def labelled_instance_count(self):
         if not self.enabled:
             return 0
         return sum(1 for m in self.canvas.annotation_metadata.values()
-                   if self._is_target_category(m) and kp.get_keypoints(m))
+                   if self._is_target_category(m) and kp.get_keypoints(m, self.names))
 
     # ----- hit testing -------------------------------------------------------------
     def _view_scale(self):
@@ -510,7 +510,7 @@ class KeypointLayer(QObject):
         metadata = self._metadata(drag['id'])
         if metadata is None:
             return
-        after = kp.get_keypoints(metadata)
+        after = kp.get_keypoints(metadata, self.names)
         if after != drag['before']:
             self.undo_stack.append([(drag['id'], drag['before'], after)])
             del self.undo_stack[:-self.HISTORY_LIMIT]

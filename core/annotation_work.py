@@ -14,6 +14,7 @@ from core.annotation_policy import category_policies
 from core.categories import (CATEGORIES, BROOD_GROUP_CATEGORIES, QUEEN_BROOD_CATEGORIES, SHARED_MASK_CATEGORIES,
                              category_label)
 from core.contributors import utc_now
+from core.keypoints import with_current_names
 
 
 VERSION = 1
@@ -175,6 +176,7 @@ def _keypoint_evidence(source, name, policy):
         if not isinstance(identity, int) or identity <= 0:
             raise ValueError('Invalid mask instance ID in ' + name)
         points = row.get('keypoints') if isinstance(row.get('keypoints'), dict) else {}
+        points = with_current_names(points, names)  # as the app shows them after a rename
         points = {key: value for key, value in points.items() if key in names}
         evidence.append(_hash([identity, points]))
         labelled += bool(points)
