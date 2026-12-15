@@ -336,6 +336,52 @@ class AssignedWorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(SyncConflictError, 'Local project settings'):
             self.prepare(local)
 
+    def test_a_new_training_review_queue_does_not_block_upload(self):
+        """A copy made before the coordinator's bee training review queue existed keeps uploading.
+
+        The first full publish that contained the queue (2026-12-08) stopped every such copy.
+        """
+        name = 'annotations/training_review.json'
+        local = self.download()
+        self.change(local)  # unsent edits from before the queue was published
+        self.assertNotIn(name, workspace(local)['local_files'])
+        _write_json(self.source / name, {'version': 1, 'items': {'alpha/0': {'state': 'candidate'}}})
+        sync_project(self.source, self.configuration, self.coordinator)
+
+        self.assertNotEqual(project_activity(local, self.configuration)['status'], 'attention')
+        published = publish_work(local, self.configuration, self.alex)
+        self.assertTrue(published['copied_files'])
+        files = _read_json(Path(published['path']) / 'manifest.json')['files']
+        self.assertEqual(files[name], file_record(self.source / name))  # the upload keeps the queue
+
+        self.prepare(local).apply()  # and the copy takes it with its next download
+        self.assertEqual((local / name).read_bytes(), (self.source / name).read_bytes())
+        self.assertEqual(workspace(local)['local_files'][name], file_record(local / name))
+
+    def test_training_review_queue_changes_do_not_block_download_or_upload(self):
+        name = 'annotations/training_review.json'
+        local = self.download()
+        self.change(local)
+        _write_json(self.source / name, {'version': 1, 'items': {'alpha/0': {'state': 'candidate'}}})
+        sync_project(self.source, self.configuration, self.coordinator)
+
+        plan = self.prepare(local)  # a download with unsent edits: they are kept
+        self.assertEqual(plan.kept_edits, ['alpha'])
+        plan.apply()
+        self.assertEqual((local / name).read_bytes(), (self.source / name).read_bytes())
+
+        _write_json(self.source / name, {'version': 1, 'items': {'alpha/0': {'state': 'accepted'}}})
+        sync_project(self.source, self.configuration, self.coordinator)  # the coordinator reviewed a candidate
+        self.assertNotEqual(project_activity(local, self.configuration)['status'], 'attention')
+        self.assertTrue(publish_work(local, self.configuration, self.alex)['copied_files'])
+        self.prepare(local).apply()
+        self.assertEqual((local / name).read_bytes(), (self.source / name).read_bytes())
+
+        # Contributors still may not edit it themselves.
+        _write_json(local / name, {'version': 1, 'items': {}})
+        with self.assertRaisesRegex(SyncConflictError, 'Local project settings'):
+            self.prepare(local)
+
     def test_local_change_after_preview_rejected(self):
         local = self.download()
         plan = self.prepare(local)

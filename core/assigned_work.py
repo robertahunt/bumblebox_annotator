@@ -207,11 +207,15 @@ def _global_files(files):
             if name.startswith('annotations/') and _annotation_video(name) is None}
 
 
-# Project-wide files that describe videos rather than how to annotate them: which
-# imaging setup each video came from, and each setup's scale calibration. The
-# coordinator changes this whenever videos are added, and no assigned annotation
-# depends on it, so contributor copies take the latest version instead of stopping.
-SHARED_METADATA = frozenset({'annotations/imaging_setups.json'})
+# Project-wide files that describe videos, or hold the coordinator's own queues, rather than
+# how to annotate: which imaging setup each video came from and each setup's scale
+# calibration, and the bee training review queue. The coordinator changes them in the
+# ordinary course of work (adding videos, reviewing training candidates), contributors
+# cannot edit them, and no assigned annotation depends on them, so contributor copies take
+# the latest version instead of stopping. The training review queue was missing here until
+# 2026-12-15: the first full publish that contained it (2026-12-08) stopped the uploads and
+# downloads of every assigned copy made before it.
+SHARED_METADATA = frozenset({'annotations/imaging_setups.json', 'annotations/training_review.json'})
 PROJECT_SETTINGS = 'annotations/project.json'
 # What a working copy with no local changes to them takes from the latest version.
 REFRESHED_SETTINGS = SHARED_METADATA | {PROJECT_SETTINGS}

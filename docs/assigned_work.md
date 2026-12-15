@@ -502,9 +502,10 @@ part of the same video, the whole update stops: mask PNGs and annotation JSONs
 are not merged file by file. A changed **annotation policy** (a category's scope or
 meaning) also requires director review, because saved annotations are read through it.
 Other project-wide settings do not: keypoint settings and the rest of
-`annotations/project.json`, and `annotations/imaging_setups.json` (each video's
+`annotations/project.json`, `annotations/imaging_setups.json` (each video's
 imaging setup and scale calibration, which changes whenever the director adds
-videos). Outstanding work keeps uploading, and a working copy takes the latest
+videos), and `annotations/training_review.json` (the director's bee training
+review queue). Outstanding work keeps uploading, and a working copy takes the latest
 version of those files with its next download. A simultaneous change after the preview requires a fresh check.
 Reassigned videos are retained on disk, removed from active work, and excluded
 from uploads when downloading other current assignments. They are never deleted
