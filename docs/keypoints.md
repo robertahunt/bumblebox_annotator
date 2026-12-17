@@ -45,6 +45,23 @@ each assigned working copy takes the new settings with its next **Download Assig
 Work already in progress keeps uploading. (A change to the annotation policy itself, a
 category's scope or meaning, still sends outstanding work to the coordinator for review.)
 
+### Publishing keypoint settings on their own
+
+A full publish checks every project file before it publishes, and sends every other local
+change with it. To send only a changed keypoint list, use **Project > Publish Keypoint
+Settings...** in the coordinator's full project:
+
+- It shows the shared project's keypoint list beside this project's, and what was added or
+  removed, and asks before publishing.
+- It publishes a new shared version that is the current one with this project's keypoint
+  settings. One small file is uploaded. The annotation policy, every other setting, and all
+  annotations stay as they were published, so other local changes wait for a full publish.
+- Assigned copies take the settings with their next **Download Assigned Work**, as after a
+  full publish. A changed list reopens keypoint work that was marked finished.
+- The project must have been published once, as deduplicated versions.
+- Videos whose keypoint work was already summarized are read again from the shared folder
+  to refresh that summary, which takes a little while for a large project.
+
 Turning keypoints off, or removing a name, never deletes saved keypoints. They stay in the
 frame files and simply aren't shown or exported.
 

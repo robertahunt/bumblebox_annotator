@@ -1299,6 +1299,11 @@ class MainWindow(QMainWindow):
         keypoints_action.setToolTip('Optional per-bee keypoints (head, thorax, abdomen tip, ...)')
         keypoints_action.triggered.connect(self.show_keypoint_settings)
         project_menu.addAction(keypoints_action)
+        publish_keypoints_action = QAction('Publish Keypoint Settings...', self)
+        publish_keypoints_action.setToolTip('Send only the keypoint settings to the shared project, '
+                                            'without a full publish')
+        publish_keypoints_action.triggered.connect(self.publish_keypoint_settings)
+        project_menu.addAction(publish_keypoints_action)
         review_action = QAction('Imported Frame Review...', self)
         review_action.triggered.connect(self.show_import_reviews)
         project_menu.addAction(review_action)
@@ -2119,6 +2124,64 @@ class MainWindow(QMainWindow):
         self.status_label.setText(
             f"Keypoints on: {', '.join(config.names)}" if enabled else
             "Keypoints off for this project (saved keypoints are kept)")
+
+    def publish_keypoint_settings(self, checked=False):
+        """Project > Publish Keypoint Settings...: a shared version that differs only in them.
+
+        For sending a changed keypoint list to assigned copies without a full publish, which
+        checks every project file first and publishes every other local change too.
+        """
+        if self._sync_in_progress:
+            return
+        if not self.project_path:
+            QMessageBox.warning(self, 'No Project', 'Please open a project first.')
+            return
+        if workspace(self.project_path):
+            QMessageBox.information(self, 'Publish Keypoint Settings',
+                'Keypoint settings are published from the coordinator\'s full project. This assigned '
+                'copy takes them with its next Download Assigned Work.')
+            return
+        if not self.contributor_session:
+            self.change_contributor()
+            if not self.contributor_session:
+                return
+        source = str(Path(self.project_path).resolve())
+        configuration = setting_json('project_sync/destination', {})
+        if (not setting_json('project_sync/projects', {}).get(source, {}).get('enabled')
+                or not configuration.get('root_id')):
+            return self.configure_project_sync()
+        from core.settings_publication import (describe_change, keypoint_settings_status,
+                                               publish_keypoint_settings)
+        session = dict(self.contributor_session)
+        self._sync_in_progress = True
+        self.refresh_backup_actions()
+        try:
+            status = SyncProgressDialog('Read Shared Keypoint Settings',
+                lambda progress, cancelled: keypoint_settings_status(source, configuration), self).run()
+            if not status['changed']:
+                QMessageBox.information(self, 'Publish Keypoint Settings',
+                                        'The shared project already has this project\'s keypoint settings.')
+                return
+            question = (describe_change(status) + '\n\nPublish only the keypoint settings? Nothing else in '
+                        'this project is published. Assigned copies take the settings with their next '
+                        'Download Assigned Work. A changed list reopens keypoint work marked finished.')
+            if QMessageBox.question(self, 'Publish Keypoint Settings', question) != QMessageBox.StandardButton.Yes:
+                return
+            result = SyncProgressDialog('Publish Keypoint Settings',
+                lambda progress, cancelled: publish_keypoint_settings(source, configuration, session,
+                                                                      progress, cancelled), self).run()
+            self.status_label.setText('Keypoint settings published')
+            message = 'Published keypoint settings as a new shared version:\n' + result['path']
+            if result.get('warning'):
+                QMessageBox.warning(self, 'Keypoint Settings Published', result['warning'] + '\n\n' + message)
+            else:
+                QMessageBox.information(self, 'Keypoint Settings Published', message)
+        except Exception as exc:
+            self.status_label.setText('Keypoint settings were not published')
+            QMessageBox.warning(self, 'Keypoint Settings Not Published', str(exc))
+        finally:
+            self._sync_in_progress = False
+            self.invalidate_backup_estimate()  # its review compared against the previous shared version
 
     def _optional_top_toolbar_entries(self):
         """Return optional top toolbars controlled by the Toolbars menu."""
