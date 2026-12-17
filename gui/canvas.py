@@ -6,6 +6,7 @@ from core.categories import (CATEGORIES, BROOD_ANNOTATION_CATEGORIES, CATEGORY_C
                              MASK_ATTRIBUTES, category_label)
 from gui.category_menu import add_category_menu_actions
 
+import copy
 import numpy as np
 import math
 from PyQt6.QtWidgets import (QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
@@ -4505,6 +4506,53 @@ class ImageCanvas(QGraphicsView):
         
         return annotations
     
+    def get_annotations_of(self, categories):
+        """get_annotations(), for the instances of some categories only (a video's shared ones, say).
+
+        Each instance's pixels are read inside its bounding box, which the geometry cache keeps, so
+        this takes a few milliseconds where get_annotations takes hundreds for a frame of bees. An
+        edit in progress must be committed first.
+        """
+        if self.editing_instance_id > 0 and self.editing_mask is not None:
+            raise ValueError('Commit the edit in progress first')
+        self._flush_pending_viz_update()
+        categories = set(categories)
+        annotations = []
+        with_pixels = set()
+        for category, mask_array in self._mask_sources():
+            if mask_array is None:
+                continue
+            instance_ids = self._stored_instance_ids(category, mask_array)
+            with_pixels.update(int(instance_id) for instance_id in instance_ids)
+            if category not in categories:
+                continue
+            for instance_id in instance_ids:
+                geometry = self.get_instance_geometry(instance_id, category)
+                if geometry.bbox is None:
+                    continue
+                x, y, width, height = (int(value) for value in geometry.bbox)
+                region = np.s_[y:y + height, x:x + width]
+                binary_mask = np.zeros(mask_array.shape, dtype=np.uint8)
+                binary_mask[region][mask_array[region] == instance_id] = 255
+                ann = copy.deepcopy(self.annotation_metadata.get(instance_id, {}))
+                ann['mask'] = binary_mask
+                ann['label'] = ann.get('label', f'instance_{instance_id}')
+                ann['area'] = int(geometry.area)
+                ann['mask_id'] = int(instance_id)
+                ann['category'] = category
+                ann['bbox'] = [x, y, width, height]
+                annotations.append(ann)
+        for instance_id, metadata in self.annotation_metadata.items():
+            if (metadata.get('bbox_only', False) and instance_id not in with_pixels
+                    and metadata.get('category', 'bee') in categories):
+                if 'bbox' not in metadata or metadata['bbox'] == [0, 0, 0, 0]:
+                    continue
+                ann = copy.deepcopy(metadata)
+                ann['mask_id'] = int(instance_id)
+                ann['bbox_only'] = True
+                annotations.append(ann)
+        return annotations
+
     def get_instance_ids(self):
         """
         Get list of all instance IDs (cached for performance)

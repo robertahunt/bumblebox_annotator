@@ -303,8 +303,13 @@ Completion records are included in backups and assigned-annotation uploads.
 Annotation edits are saved locally after about 2.5 seconds of inactivity, after
 the stroke finishes. Autosave snapshots the active mask without ending the edit
 or clearing brush undo. It waits for a pending frame save before queuing another
-snapshot. Local saves may still take time for large video-wide masks. Manual
-Save remains available. Unsaved changes, Saving locally, Local save failed,
+snapshot. Going to another frame queues the same kind of save for the frame being
+left and shows the next frame at once; it waits only when you go back to the very
+frame still being written. While a save of a video's shared masks (hive, pollen)
+is pending, other frames show them from memory. A save rewrites only the files
+whose contents changed: an edit to a bee leaves the video's hive and pollen files
+alone, and saving again without changes writes nothing. Local saves may still
+take time for large video-wide masks. Manual Save remains available. Unsaved changes, Saving locally, Local save failed,
 and Changes to upload are distinct states.
 
 Closing saves pending local annotation edits and waits for outstanding writes.

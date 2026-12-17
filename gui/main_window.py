@@ -78,7 +78,7 @@ from .garbage_collection import collect_in_gui_thread_only
 from core.video_processor import VideoProcessor
 from core.annotation import AnnotationManager, video_wide_files_signature
 from core.annotation_snapshot import AnnotationSnapshot, SnapshotSave
-from core.categories import CATEGORIES, DISPLAY_CATEGORIES, BROOD_ANNOTATION_CATEGORIES, BROOD_SHORT_LABELS, BROOD_MODEL_LABEL, category_label, training_categories
+from core.categories import CATEGORIES, MASK_CATEGORIES, DISPLAY_CATEGORIES, BROOD_ANNOTATION_CATEGORIES, BROOD_SHORT_LABELS, BROOD_MODEL_LABEL, category_label, training_categories
 from gui.category_menu import add_category_menu_actions
 from core.annotation_scope import split_annotations, merge_annotations, frame_categories
 from core.annotation_copy import training_copy_targets, selected_copy_masks, merge_copied_masks
@@ -1706,6 +1706,9 @@ class MainWindow(QMainWindow):
 
     def _receive_snapshot_saved(self, result):
         """An old save must never mark newer edits (or another frame) clean."""
+        if result['project'] == str(self.project_path) and -1 in result['records']:
+            # The video's shared masks are on screen on every frame of it, whichever frame saved them.
+            self._receive_saved_attribution(result['project'], result['video'], -1, result['records'][-1])
         if (result['project'] != str(self.project_path)
                 or (result['video'], result['frame']) != self._frame_annotation_key()
                 or result['revision'] != self._annotation_revision):
@@ -4748,8 +4751,14 @@ class MainWindow(QMainWindow):
         return had_edit_pixels
 
     def _save_annotation_sources(self, video_id=None, list_idx=None, annotations=None,
-                                 force=False, use_background=False, refresh_next_id=False):
-        """Save dirty source annotation files without regenerating derived COCO files."""
+                                 force=False, use_background=False, refresh_next_id=False, leaving=False):
+        """Save dirty source annotation files without regenerating derived COCO files.
+
+        leaving: the frame on screen is about to be replaced by another (with use_background and no
+        annotations given). The save is queued even behind one still being written, and the frame is
+        counted as saved at once, since nothing will be on screen to mark saved later; a write that
+        fails is reported through the save worker like any other background save.
+        """
         if not self.project_path:
             return {'saved_any': False, 'reason': 'no_project'}
         require_no_update(self.project_path)
@@ -4775,20 +4784,27 @@ class MainWindow(QMainWindow):
         if use_background and annotations is None:
             if target_video_id != self.current_video_id or target_list_idx != self.current_frame_idx:
                 raise ValueError('Canvas snapshots can only save the displayed frame')
-            if self.save_worker.save_queue.unfinished_tasks:
+            if self.save_worker.save_queue.unfinished_tasks and not leaving:
                 return {'saved_any': False, 'reason': 'pending'}
             save_frame = force or self.current_frame_modified or frame_key in self.dirty_frame_annotation_keys
             save_video = force or self.current_frame_modified or target_video_id in self.dirty_video_annotation_ids
             if not save_frame and not save_video:
                 return {'saved_any': False, 'reason': 'clean'}
-            self._capture_count_baseline(target_video_id, frame_idx_in_video, save_frame, save_video)
-            task = SnapshotSave(AnnotationSnapshot.capture(self.canvas),
-                                frozenset(frame_categories(self.annotation_manager.project_info)),
-                                save_frame, save_video, self._annotation_revision)
-            # An older binary-mask cache must not hide this save on returning to the frame.
-            self.annotation_manager.frame_annotations.pop((target_video_id, target_list_idx), None)
-            self.save_worker.add_snapshot_task(self.project_path, target_video_id, frame_idx_in_video, task)
+            already_queued = (str(self.project_path), target_video_id, frame_idx_in_video,
+                              self._annotation_revision) in tuple(self.save_worker.pending_snapshots)
+            if not (leaving and already_queued):  # an autosave of exactly this state may still be writing
+                self._capture_count_baseline(target_video_id, frame_idx_in_video, save_frame, save_video)
+                task = SnapshotSave(AnnotationSnapshot.capture(self.canvas),
+                                    frozenset(frame_categories(self.annotation_manager.project_info)),
+                                    save_frame, save_video, self._annotation_revision)
+                # An older binary-mask cache must not hide this save on returning to the frame.
+                self.annotation_manager.frame_annotations.pop((target_video_id, target_list_idx), None)
+                self.save_worker.add_snapshot_task(self.project_path, target_video_id, frame_idx_in_video, task)
             self.coco_export_dirty = True
+            if leaving:
+                self.dirty_frame_annotation_keys.discard(frame_key)
+                self.dirty_video_annotation_ids.discard(target_video_id)
+                self.current_frame_modified = False
             if hasattr(self, 'workflow'):
                 self.workflow.saved(refresh=False)
             # Keep dirty flags until the matching revision has actually reached disk.
@@ -5816,14 +5832,6 @@ class MainWindow(QMainWindow):
     def load_frame(self, idx):
         """Load a specific frame"""
         if 0 <= idx < len(self.frames):
-            # Snapshot autosaves do not populate the large binary-mask cache.
-            # Finish them before navigation can read their frame/shared sources.
-            if self.save_worker.pending_snapshots:
-                try:
-                    self.save_worker.wait_until_idle()
-                except Exception as exc:
-                    QMessageBox.warning(self, 'Local Work Not Saved', str(exc))
-                    return
             # IMPORTANT: Capture the video ID for the current frame BEFORE any changes
             # This must be done first because self.current_video_id and self.frame_video_ids
             # may be updated when switching videos
@@ -5833,6 +5841,17 @@ class MainWindow(QMainWindow):
             if old_video_id is None:
                 old_video_id = self.current_video_id
             target_video_id = self.frame_video_ids[idx] if idx < len(self.frame_video_ids) else self.current_video_id
+            # A frame's own files must not be read while a background save is writing them. That is
+            # so only when going back to the very frame a queued save is for; any other frame change
+            # goes ahead. (The video's shared masks come from memory while a save of them is
+            # pending: _video_level_annotations.) Until 2026-12-17 every frame change waited here for
+            # any autosave still being written, most of a second with the window frozen.
+            if self._frame_save_pending(target_video_id, idx):
+                try:
+                    self.save_worker.wait_until_idle()
+                except Exception as exc:
+                    QMessageBox.warning(self, 'Local Work Not Saved', str(exc))
+                    return
             preserve_canvas_view = (
                 self.canvas.current_image is not None
                 and self.current_frame_idx != idx
@@ -5848,25 +5867,15 @@ class MainWindow(QMainWindow):
                     self.canvas.editing_mask is not None
                     and np.any(self.canvas.editing_mask > 0)
                 )
-                self.canvas.commit_editing()
+                # No redraw: this frame is about to be replaced.
+                self.canvas.commit_editing(rebuild=False)
                 if had_edit_pixels:
                     self._mark_current_annotations_dirty()
 
             # Auto-save current frame annotations before loading new frame (only if modified)
-            if self.current_frame_idx != idx and self.project_path and self.current_frame_modified:
+            if self.current_frame_idx != idx and self.project_path:
                 try:
-                    if old_video_id:  # Only save if we know the video
-                        # Update video next_mask_id tracking
-                        if old_video_id in self.video_next_mask_id:
-                            self.video_next_mask_id[old_video_id] = self.canvas.next_mask_id
-
-                        self._save_annotation_sources(
-                            video_id=old_video_id,
-                            list_idx=self.current_frame_idx,
-                            annotations=self.canvas.get_annotations(),
-                            use_background=True,
-                            refresh_next_id=False
-                        )
+                    self._save_when_leaving(old_video_id)
                 except Exception as e:
                     print(f"Warning: Failed to queue save: {e}")
             
@@ -6158,25 +6167,119 @@ class MainWindow(QMainWindow):
             elapsed = int((time.perf_counter() - started) * 1000)
             self.play_timer.start(max(self.PLAY_MIN_GAP_MS, self.PLAY_INTERVAL_MS - elapsed))
 
+    def _pending_snapshot_saves(self):
+        """(video, frame) of each background save of a canvas snapshot not yet finished, for this project."""
+        project = str(self.project_path)
+        return [(key[1], key[2]) for key in tuple(self.save_worker.pending_snapshots) if key[0] == project]
+
+    def _frame_save_pending(self, video_id, list_idx):
+        """A background save of this very frame is queued or being written."""
+        pending = self._pending_snapshot_saves()
+        return bool(pending) and (video_id, self._get_frame_idx_in_video(list_idx)) in pending
+
+    def _shared_save_pending(self, video_id):
+        """A background save that may be writing this video's shared files is queued or running."""
+        return any(video == video_id for video, _frame in self._pending_snapshot_saves())
+
+    def _save_when_leaving(self, video_id):
+        """Queue the save of the frame on screen, which another frame is about to replace.
+
+        The save thread gets a copy of the canvas's ID arrays and does the rest. Until 2026-12-17 this
+        thread built one full-frame mask per instance, copied them all into memory and wrote the
+        video's shared masks itself before the next frame could load (about 0.5 s for 32 instances).
+        """
+        modified = self.current_frame_modified
+        if not video_id:
+            return
+        if modified and video_id in self.video_next_mask_id:
+            self.video_next_mask_id[video_id] = self.canvas.next_mask_id
+        showing = video_id == self.current_video_id and self.canvas.current_image is not None
+        if not showing:
+            # Not expected. The older route can save a frame of a video other than the current one.
+            self._kept_video_annotations = None
+            if modified:
+                self._save_annotation_sources(video_id=video_id, list_idx=self.current_frame_idx,
+                                              annotations=self.canvas.get_annotations(),
+                                              use_background=True, refresh_next_id=False)
+            return
+        try:
+            if modified:
+                # First, and on its own: nothing below may keep the edit from being queued.
+                self._save_annotation_sources(video_id=video_id, list_idx=self.current_frame_idx,
+                                              use_background=True, leaving=True, refresh_next_id=False)
+        finally:
+            if modified or self._shared_save_pending(video_id):
+                # The next frame must not read shared files a save may be writing: it gets them from here.
+                try:
+                    self._keep_shared_annotations_from_canvas(video_id)
+                except Exception as exc:
+                    # Without a copy in memory the next frame waits for the save and reads the files.
+                    print(f"Warning: could not keep the video's shared annotations in memory: {exc}")
+                    self._kept_video_annotations = None
+
+    def _keep_shared_annotations_from_canvas(self, video_id):
+        """Make the canvas's video-wide annotations the kept copy: they are the newest there are.
+
+        Called for the frame on screen, with no edit in progress, before another frame replaces it.
+        The copy keeps the record of which files the canvas's contents came from, so that it can
+        stay in use if the save turns out to write nothing (see _video_level_annotations).
+        """
+        kept = self._kept_video_annotations
+        if kept is None or kept[0][:2] != (str(self.project_path), video_id):
+            # No ArUco links in memory to go with the masks: read everything once the save is done.
+            self._kept_video_annotations = None
+            return
+        per_frame = frame_categories(self.annotation_manager.project_info)
+        annotations = self.canvas.get_annotations_of(
+            [category for category in MASK_CATEGORIES if category not in per_frame])
+        for annotation in annotations:
+            if isinstance(annotation.get('mask'), np.ndarray):
+                annotation['mask'].flags.writeable = False
+        self._kept_video_annotations = (kept[0], (annotations, kept[1][1]), True)
+
     def _video_level_annotations(self, video_id):
         """Video-wide annotations (hive, pollen, chamber, shared brood) and ArUco links for a frame load.
 
         They are the same on every frame of a video, and reading them means decoding a full-frame image
         per category (about 70 ms for a hive and a pollen mask). The current video's are kept and used
         again for as long as its shared files are the ones that were read: same size, modification time
-        and inode, and no save of shared files by this app since (AnnotationManager.video_wide_saves).
+        and inode, and no shared file written by this app since (AnnotationManager.video_wide_saves).
         Each call gets its own copy of everything but the mask arrays, which are read-only.
+
+        While a background save that may be writing those files is pending, they are not read at all:
+        the kept copy is used, which the frame that queued the save took from its canvas
+        (_keep_shared_annotations_from_canvas). Once the save is done, a copy that came from the canvas
+        stays in use only if the save wrote no shared file and did not fail; otherwise the files are
+        read again.
         """
         manager = self.annotation_manager
-        read = (str(self.project_path), video_id, manager.video_wide_saves,
-                video_wide_files_signature(self.project_path, video_id))
+        project = str(self.project_path)
+
+        def files_now():
+            return (project, video_id, manager.video_wide_saves,
+                    video_wide_files_signature(self.project_path, video_id))
+
         kept = self._kept_video_annotations
-        if kept is None or kept[0] != read:
+        if kept is not None and kept[0][:2] != (project, video_id):
+            kept = None
+        pending = self._shared_save_pending(video_id)
+        if kept is not None and not pending:
+            failed = any(key[0] == project and key[1] == video_id for key in tuple(self.save_worker.failed_tasks))
+            if kept[0] != files_now() or (kept[2] and failed):
+                kept = None
+            elif kept[2]:
+                kept = (kept[0], kept[1], False)  # saved, and the files did not need to change
+        if kept is None:
+            if pending:
+                # Nothing in memory to go by, and the files may be half-written: let the save finish.
+                self.save_worker.wait_until_idle(raise_errors=False)
+            read = files_now()
             annotations, aruco_tracking = manager.load_video_annotations(self.project_path, video_id)
             for annotation in annotations:
                 if isinstance(annotation.get('mask'), np.ndarray):
                     annotation['mask'].flags.writeable = False
-            kept = self._kept_video_annotations = (read, (annotations, aruco_tracking))
+            kept = (read, (annotations, aruco_tracking), False)
+        self._kept_video_annotations = kept
         annotations, aruco_tracking = kept[1]
         copies = []
         for annotation in annotations:
