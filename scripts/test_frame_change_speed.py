@@ -1,4 +1,5 @@
-"""Changing frame: no forced garbage collection, and a video's shared masks read once (disposable projects)."""
+"""Changing frame: no forced garbage collection, a video's shared masks read once, and a frame's own
+annotations kept without copying their masks (disposable projects)."""
 
 import gc
 import os
@@ -8,7 +9,11 @@ from unittest.mock import patch
 import numpy as np
 from PyQt6.QtCore import Qt
 
+import cv2
+
 from core.annotation import AnnotationManager, video_wide_files_signature
+from core.coco_masks import decode_segmentation, decode_segmentation_255, encode_mask
+from core.frame_cache import FrameCache, PreloadWorker
 from scripts import test_assigned_work_gui as fixtures
 from scripts.test_project_sync import annotation
 
@@ -120,6 +125,84 @@ class FrameChangeTests(unittest.TestCase):
         hive.unlink()
         self.assertNotIn(first, (video_wide_files_signature(project, 'alpha'),))
         self.assertEqual(set(video_wide_files_signature(project, 'no-such-video')), {None})
+
+    def test_a_frame_read_from_disk_is_kept_without_copying_its_masks(self):
+        window = self.open()
+        manager = window.annotation_manager
+        manager.frame_annotations.clear()
+        read = []
+        real = manager.load_frame_annotations
+        with patch.object(manager, 'load_frame_annotations', side_effect=lambda *a: read.append(real(*a)) or read[-1]):
+            self.go(window, 1)
+        [loaded] = [annotations for annotations in read if annotations]
+        [kept] = [value for key, value in manager.frame_annotations.items() if key[0] == 'alpha']
+        self.assertEqual(len(kept), len(loaded))
+        for mine, theirs in zip(kept, loaded):
+            self.assertIs(mine['mask'], theirs['mask'])          # the array itself
+            self.assertIsNot(mine, theirs)                       # the rest is a copy
+            self.assertEqual({k: v for k, v in mine.items() if k != 'mask'},
+                             {k: v for k, v in theirs.items() if k != 'mask'})
+            if isinstance(theirs.get('provenance'), dict):
+                self.assertIsNot(mine['provenance'], theirs['provenance'])
+
+
+class AnnotationMemoryTests(unittest.TestCase):
+    def test_decoding_straight_to_255_gives_the_same_array_as_decoding_then_multiplying(self):
+        rng = np.random.default_rng(1)
+        cases = []
+        for _ in range(30):
+            mask = (rng.random((rng.integers(1, 60), rng.integers(1, 80))) < rng.random()).astype(np.uint8)
+            cases.append((encode_mask(mask), mask.shape, mask * 255))
+        polygons = [[5.0, 5.0, 40.0, 6.0, 38.0, 30.0, 6.0, 28.0], [50.0, 50.0, 60.0, 50.0, 60.0, 60.0]]
+        cases += [(polygons, (70, 90), None), ([], (7, 9), np.zeros((7, 9), np.uint8)),
+                  ({'size': [4, 5], 'counts': [3, 2, 5, 4, 6]}, (4, 5), None)]  # polygons, nothing, uncompressed
+        for segmentation, (height, width), expected in cases:
+            fast = decode_segmentation_255(segmentation, height, width)
+            slow = decode_segmentation(segmentation, height, width) * 255
+            self.assertEqual((fast.dtype, fast.shape), (slow.dtype, slow.shape))
+            np.testing.assert_array_equal(fast, slow)
+            if expected is not None:
+                np.testing.assert_array_equal(fast, expected)
+            self.assertTrue(fast.flags.writeable)
+
+    def test_keeping_a_frame_copies_its_masks_unless_told_they_were_just_read(self):
+        manager = AnnotationManager(max_cache_size=2)
+        mask = np.zeros((6, 8), np.uint8)
+        mask[1:3, 2:5] = 255
+        given = [{'mask_id': 1, 'mask': mask, 'provenance': {'created_by': None}}]
+        manager.set_frame_annotations(0, given, video_id='v')
+        copied = manager.get_frame_annotations(0, video_id='v')[0]
+        self.assertIsNot(copied['mask'], mask)
+        np.testing.assert_array_equal(copied['mask'], mask)
+        manager.set_frame_annotations(1, given, video_id='v', copy_masks=False)
+        shared = manager.get_frame_annotations(1, video_id='v')[0]
+        self.assertIs(shared['mask'], mask)
+        self.assertIsNot(shared['provenance'], given[0]['provenance'])
+        self.assertTrue(mask.flags.writeable)
+        # A third frame pushes out the oldest, without a forced garbage collection.
+        with patch.object(gc, 'collect', side_effect=AssertionError('forced collection')):
+            manager.set_frame_annotations(2, given, video_id='v')
+        self.assertEqual(set(manager.frame_annotations), {('v', 1), ('v', 2)})
+
+    def test_reading_frames_ahead_does_not_read_their_annotations(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder:
+            paths = []
+            for index in range(5):
+                paths.append(Path(folder) / f'frame_{index:06d}.jpg')
+                cv2.imwrite(str(paths[-1]), np.full((12, 16, 3), 40 * index, np.uint8))
+            manager = Mock()
+            manager.get_frame_annotations.return_value = []
+            cache = FrameCache(max_size=10)
+            worker = PreloadWorker(cache, manager)  # not started: one request handled here
+            worker.project_path, worker.current_video_id, worker.frame_video_ids = folder, 'v', ['v'] * 5
+            with patch.object(gc, 'collect', side_effect=AssertionError('forced collection')):
+                worker._process_request({'current_idx': 1, 'frame_paths': paths})
+            self.assertEqual(sorted(index for index in range(5) if cache.is_cached(index)), [0, 2, 3, 4])
+            manager.load_frame_annotations.assert_not_called()
+            manager.set_frame_annotations.assert_not_called()
 
 
 if __name__ == '__main__':

@@ -203,32 +203,11 @@ class PreloadWorker(threading.Thread):
                 self.frame_cache.put(idx, frame_image)
                 # print(f"Preloaded frame {idx}")
             
-            # Load annotations if annotation manager is available
-            if self.annotation_manager and self.project_path:
-                # Get video ID for this frame
-                if idx < len(self.frame_video_ids):
-                    frame_video_id = self.frame_video_ids[idx]
-                else:
-                    frame_video_id = self.current_video_id
-                
-                # Only preload if not already cached
-                cached_anns = self.annotation_manager.get_frame_annotations(idx)
-                if not cached_anns and frame_video_id:
-                    # Extract frame index within video from filename
-                    frame_idx_in_video = self._get_frame_idx_in_video(idx, frame_paths)
-                    
-                    # Load annotations
-                    try:
-                        annotations = self.annotation_manager.load_frame_annotations(
-                            self.project_path, frame_video_id, frame_idx_in_video
-                        )
-                        if annotations:
-                            self.annotation_manager.set_frame_annotations(idx, annotations)
-                            # print(f"Preloaded annotations for frame {idx}")
-                    except Exception as e:
-                        # Silent failure - annotation preloading is best-effort
-                        pass
-    
+            # Annotations are not read ahead. Until 2026-12-17 they were, into AnnotationManager's
+            # memory under the frame's list position alone, where load_frame (which asks by video
+            # and position) never found them. Each read decoded every mask of a neighbouring frame
+            # in this thread and pushed out one of the two frames the window had kept.
+
     def _get_frame_idx_in_video(self, list_idx, frame_paths):
         """
         Get the frame index within the video for a given list index

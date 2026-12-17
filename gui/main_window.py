@@ -5994,9 +5994,10 @@ class MainWindow(QMainWindow):
                         self.project_path, self.current_video_id, frame_idx_in_video
                     )
                     
-                    # Update cache
+                    # Update cache. These masks were just read and are only read from here on.
                     if annotations:
-                        self.annotation_manager.set_frame_annotations(idx, annotations, video_id=self.current_video_id)
+                        self.annotation_manager.set_frame_annotations(
+                            idx, annotations, video_id=self.current_video_id, copy_masks=False)
 
                 # Load video-level chamber/hive/pollen annotations and merge
                 if self.project_path and self.current_video_id:

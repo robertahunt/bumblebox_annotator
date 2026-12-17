@@ -12,7 +12,7 @@ import math
 from functools import wraps
 from threading import RLock
 from copy import deepcopy
-from core.coco_masks import encode_mask, decode_segmentation
+from core.coco_masks import encode_mask, decode_segmentation_255
 from core.categories import CATEGORIES, SHARED_MASK_CATEGORIES
 from core.contributors import AnnotationAttributor
 from core.annotation_policy import default_policy, category_policies
@@ -691,9 +691,8 @@ class AnnotationManager:
             if mask_id > 0:
                 # Extract this instance's mask from combined mask
                 if 'mask_coco_rle' in ann_meta:
-                    instance_mask = decode_segmentation(
-                        ann_meta['mask_coco_rle'], *combined_mask.shape[:2]
-                    ) * 255
+                    instance_mask = decode_segmentation_255(
+                        ann_meta['mask_coco_rle'], *combined_mask.shape[:2])
                 else:
                     instance_mask = (combined_mask == mask_id).astype(np.uint8) * 255
                 
@@ -842,17 +841,20 @@ class AnnotationManager:
             return self.frame_annotations[cache_key]
         return []
         
-    def set_frame_annotations(self, frame_idx, annotations, video_id=None):
+    def set_frame_annotations(self, frame_idx, annotations, video_id=None, copy_masks=True):
         """Set annotations for a frame with LRU cache management
         
         Args:
             frame_idx: Frame index
             annotations: List of annotation dicts
             video_id: Optional video identifier for cache key. If None, uses frame_idx only (legacy)
+            copy_masks: False keeps the mask arrays themselves instead of copies of them, for a caller
+                that has just read them from disk and will not change them. Copying a frame's masks
+                moves hundreds of megabytes (one full-frame array per instance). Everything else is
+                copied either way.
         """
         import copy
         import numpy as np
-        import gc
         
         # Use (video_id, frame_idx) as cache key if video_id provided, otherwise just frame_idx
         cache_key = (video_id, frame_idx) if video_id else frame_idx
@@ -880,14 +882,25 @@ class AnnotationManager:
 
         if prev is None or not deep_equal(prev, annotations):
             self.unsaved_changes = True
-        
+
+        def kept(annotations):
+            if copy_masks:
+                return copy.deepcopy(annotations)
+            result = []
+            for annotation in annotations:
+                entry = copy.deepcopy({key: value for key, value in annotation.items() if key != 'mask'})
+                if 'mask' in annotation:
+                    entry['mask'] = annotation['mask']
+                result.append(entry)
+            return result
+
         # Update existing entry
         if cache_key in self.frame_annotations:
             self.frame_annotations.move_to_end(cache_key)
             # Delete old annotations before replacing
             old_anns = self.frame_annotations[cache_key]
             del old_anns
-            self.frame_annotations[cache_key] = copy.deepcopy(annotations)
+            self.frame_annotations[cache_key] = kept(annotations)
             # print(f"Annotation cache: updated frame {cache_key}")
         else:
             # Evict oldest if over capacity BEFORE adding new one
@@ -895,13 +908,13 @@ class AnnotationManager:
                 oldest_key = next(iter(self.frame_annotations))
                 old_anns = self.frame_annotations[oldest_key]
                 del self.frame_annotations[oldest_key]
-                # Explicitly delete annotation data (includes large mask arrays)
+                # Freed as soon as nothing refers to it; no forced collection (about 65 ms, and it
+                # found nothing to free).
                 del old_anns
-                gc.collect()
                 print(f"Annotation cache: evicted {oldest_key} to make room for {cache_key}")
             
             # Store annotations (deep copy to avoid external modifications)
-            self.frame_annotations[cache_key] = copy.deepcopy(annotations)
+            self.frame_annotations[cache_key] = kept(annotations)
             print(f"Annotation cache: cached {cache_key}, cache size={len(self.frame_annotations)}/{self.max_cache_size}")
     
     def clear_annotation_cache(self, keep_recent=10):
