@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Play and Pause: stepping through the frames in view on a disposable project."""
 
-import gc
 import os
 import sys
 import tempfile
@@ -116,7 +115,6 @@ class PlaybackTests(unittest.TestCase):
         self.assertFalse(w.play_timer.isActive())
         self.assertIn('Play', w.play_button.text())
         self.assertTrue(w.instance_list.isEnabled())
-        self.assertEqual(gc.get_freeze_count(), 0)
 
     def test_play_runs_to_the_last_frame_and_stops(self):
         w = self.window
@@ -255,7 +253,6 @@ class PlaybackTests(unittest.TestCase):
         with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Discard):
             w.close()
         self.assertFalse(w.is_playing)
-        self.assertEqual(gc.get_freeze_count(), 0)
 
 
 if __name__ == '__main__':

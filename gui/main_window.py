@@ -74,6 +74,7 @@ from .project_overview_dialog import ProjectOverviewDialog
 from .video_browsing import (SPLIT_ROLE, OneLineDelegate, VideoBrowserControls, VideoListItem,
                              VideoRowColors, VideoRowDelegate, keep_in_view, videos_in_view)
 from .workspaces import WorkspaceController
+from .garbage_collection import collect_in_gui_thread_only
 from core.video_processor import VideoProcessor
 from core.annotation import AnnotationManager, video_wide_files_signature
 from core.annotation_snapshot import AnnotationSnapshot, SnapshotSave
@@ -291,6 +292,8 @@ class MainWindow(QMainWindow):
         self.init_ui()
         self.setup_shortcuts()
         self.load_settings()
+        # Garbage collection in this thread only, from now on (gui/garbage_collection.py).
+        self.garbage_collector = collect_in_gui_thread_only()
         self.contributor_session = None
         self._sync_in_progress = False
         self._backup_estimate = None
@@ -5250,6 +5253,9 @@ class MainWindow(QMainWindow):
             self._apply_project_keypoint_config()
             self._update_import_review_controls()
             self.workflow.project_loaded()
+            if getattr(self, 'garbage_collector', None) is not None:
+                # Opening a project is slow anyway: collect what the last project left, set the rest aside.
+                self.garbage_collector.settle()
             self.show_annotation_policy(automatic=True)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load project: {str(e)}")
