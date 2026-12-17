@@ -6,8 +6,8 @@ import time
 import unittest
 
 from core.annotation_work import mark_finished
-from core.assigned_work import (accept_submission, publish_work, read_assignments, save_assignments,
-                               shared_assignment_progress)
+from core.assigned_work import (LocalFilesChanged, accept_submission, latest_snapshot, publish_work,
+                               read_assignments, save_assignments, shared_assignment_progress)
 from core.project_sync import SyncConflictError, _inventory, _read_json, _write_json
 from core.project_update import PreparedUpdate
 from core.work_session import WorkSession, publish_report, read_reports
@@ -169,6 +169,97 @@ class AutomaticWorkTests(unittest.TestCase):
         self.assertEqual(read_reports(self.view(), self.alex['id']), records)
         self.assertTrue(WorkSession(local, a.actor).data['pending'])
 
+    # ----- uploading while annotation and saving carry on (2026-12-17) -----
+    def test_a_save_that_lands_during_an_upload_stops_it_before_anything_is_published(self):
+        local = self.download()
+        self.change(local)
+        before = latest_snapshot(self.view())[1]
+        from core import annotation_work
+        real = annotation_work.build_index
+
+        def save_then_summarize(*args, **kwargs):
+            self.change(local, index=0)  # the app saves the frame again, late in the upload
+            return real(*args, **kwargs)
+
+        with patch('core.annotation_work.build_index', side_effect=save_then_summarize):
+            with self.assertRaises(LocalFilesChanged):
+                publish_work(local, self.configuration, self.alex, auto_ready=True)
+        self.assertEqual(latest_snapshot(self.view())[1], before)  # no new shared version
+        # Still an ordinary upload afterwards, with both saves in it.
+        result = publish_work(local, self.configuration, self.alex, auto_ready=True)
+        self.assertNotIn('unchanged', result)
+        self.assertNotEqual(latest_snapshot(self.view())[1], before)
+
+    def test_a_file_saved_again_between_reading_and_copying_is_a_local_change_not_a_damaged_copy(self):
+        import shutil
+        local = self.download()
+        self.change(local)
+        real, saved_again = shutil.copy2, []
+
+        def copy(source, target, **kwargs):
+            # Just as this frame's metadata is about to be copied, the app saves the frame again.
+            if not saved_again and str(source).endswith('annotations/json/alpha/frame_000000.json'):
+                saved_again.append(True)
+                anns = self.manager_for(local).load_frame_annotations(local, 'alpha', 0)
+                anns[0]['mask'][1, 1] = 255
+                self.manager_for(local).save_frame_annotations(local, 'alpha', 0, anns)
+            return real(source, target, **kwargs)
+
+        with patch('core.assigned_work.shutil.copy2', side_effect=copy):
+            with self.assertRaises(LocalFilesChanged):
+                publish_work(local, self.configuration, self.alex, auto_ready=True)
+        self.assertTrue(saved_again)
+
+    def manager_for(self, local):
+        from core.annotation import AnnotationManager
+        manager = AnnotationManager()
+        manager.contributor_session = self.alex
+        return manager
+
+    def test_the_first_and_last_looks_at_the_files_wait_for_a_save_in_progress(self):
+        """A save writes several files; the upload must never list them part-way through one."""
+        from threading import Event, RLock, Thread
+        local = self.download()
+        self.change(local)
+        lock, messages, done = RLock(), [], Event()
+        outcome = {}
+
+        def upload():
+            try:
+                outcome['result'] = publish_work(local, self.configuration, self.alex, auto_ready=True,
+                                                 progress=messages.append, local_lock=lock)
+            except Exception as exc:
+                outcome['error'] = exc
+            done.set()
+
+        with lock:  # a save is being written
+            thread = Thread(target=upload)
+            thread.start()
+            deadline = time.monotonic() + 10
+            while not any('Checking local file metadata' in m for m in messages):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            time.sleep(0.3)
+            self.assertFalse(done.is_set())
+            self.assertFalse(any(m.startswith('Local check') for m in messages))  # not listed yet
+        self.assertTrue(done.wait(20))
+        thread.join()
+        self.assertNotIn('error', outcome)
+        self.assertEqual(outcome['result']['copied_files'] > 0, True)
+
+        class Counting:
+            entered = 0
+
+            def __enter__(self):
+                Counting.entered += 1
+
+            def __exit__(self, *exc):
+                return False
+
+        self.change(local)
+        publish_work(local, self.configuration, self.alex, auto_ready=True, local_lock=Counting())
+        self.assertGreaterEqual(Counting.entered, 2)  # the first listing and the last
+
 
 class AutomaticWorkGuiTests(unittest.TestCase):
     from scripts import test_project_home as gui_fixtures
@@ -260,7 +351,6 @@ class AutomaticWorkGuiTests(unittest.TestCase):
         self.assertTrue(auto.blocked)
         self.assertIn('needs attention', auto.description())
         self.assertFalse(self.window._sync_in_progress)
-        self.assertIsNone(auto.dialog)
 
     def test_close_offline_retains_queue_and_end_report_without_network(self):
         from gui.lab_startup import set_working_locally
@@ -323,6 +413,97 @@ class AutomaticWorkGuiTests(unittest.TestCase):
         self.assertFalse(flow.review_notification.isHidden())
         self.assertFalse(inbox.activity_note.isHidden())
         self.window.grab().save('/tmp/bumblebox-automatic-work.png')
+
+    # ----- uploads run in the background: no dialog, annotation and saving carry on (2026-12-17) -----
+    @staticmethod
+    def uploaded(**extra):
+        return dict({'ready': [], 'path': 'shared', 'copied_files': 1, 'uploaded_videos': ['alpha'],
+                     'changed_videos': ['alpha']}, **extra)
+
+    def test_an_upload_shows_no_dialog_and_does_not_hold_back_saving_or_closing(self):
+        from threading import Event
+        from PyQt6.QtWidgets import QApplication
+        flow, auto = self.prepare()
+        auto.saved()
+        started, release = Event(), Event()
+
+        def slow_upload(*args, **kwargs):
+            started.set()
+            release.wait(10)
+            return self.uploaded()
+
+        with patch('gui.automatic_work.publish_work', side_effect=slow_upload) as upload, \
+                patch('gui.automatic_work.publish_report'):
+            auto.retry()
+            self.assertTrue(started.wait(10))
+            try:
+                self.assertTrue(auto.uploading())
+                self.assertIsNone(QApplication.activeModalWidget())
+                self.assertIs(upload.call_args.kwargs['local_lock'], self.window.annotation_manager.save_lock)
+                # Other shared-folder actions wait for the upload; the window itself is not held.
+                self.assertTrue(self.window._sync_in_progress)
+                self.assertFalse(self.window._sync_operation)
+                self.assertFalse(self.window.sync_project_action.isEnabled())
+                self.assertIn('uploading', auto.description())
+                # Autosave is not held back.
+                self.window.current_frame_modified = True
+                with patch.object(self.window, '_save_annotation_sources') as save:
+                    flow.autosave()
+                    save.assert_called_once_with(use_background=True)
+                self.window.current_frame_modified = False
+            finally:
+                release.set()
+            self.wait_worker(auto)
+        self.assertFalse(self.window._sync_in_progress)
+        self.assertFalse(auto.pending())
+        self.assertTrue(self.window.sync_project_action.isEnabled())
+
+    def test_a_save_during_an_upload_keeps_the_work_queued_and_the_next_quiet_moment_uploads_it(self):
+        flow, auto = self.prepare()
+        auto.saved()
+        with patch('gui.automatic_work.publish_work',
+                   side_effect=LocalFilesChanged('Local files changed while publishing. Save and retry.')):
+            auto.retry()
+            self.wait_worker(auto)
+        self.assertTrue(auto.pending())
+        self.assertFalse(auto.blocked)
+        self.assertIn('queued', auto.description())
+        self.assertFalse(auto.session.data.get('upload_error'))  # nothing went wrong, nothing to report
+        self.assertEqual(auto.last_attempt, 0.0)  # not a failed attempt: no one-minute wait
+        self.assertGreater(auto.due, time.monotonic())  # but not at once either
+        auto.tick()
+        self.assertIsNone(auto.worker)
+        with patch('gui.automatic_work.monotonic', return_value=time.monotonic() + 60):
+            auto.tick()
+            self.assertTrue(auto.uploading())
+            self.wait_worker(auto)
+        self.assertFalse(auto.pending())
+        self.assertFalse(auto.blocked)
+
+    def test_closing_during_an_upload_stops_it_and_the_session_end_uploads_what_is_left(self):
+        from threading import Event
+        flow, auto = self.prepare()
+        auto.saved()
+        started, calls = Event(), []
+
+        def upload(*args, cancelled, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:  # the background upload, stopped by closing
+                started.set()
+                deadline = time.monotonic() + 10
+                while not cancelled() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                raise InterruptedError('Publishing cancelled; local work remains saved.')
+            return self.uploaded()
+
+        with patch('gui.automatic_work.publish_work', side_effect=upload), \
+                patch('gui.automatic_work.publish_report'):
+            auto.retry()
+            self.assertTrue(started.wait(10))
+            self.assertTrue(auto.finish_session())
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(auto.blocked)
+        self.assertFalse(auto.pending())
 
 
 if __name__ == '__main__':

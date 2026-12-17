@@ -204,6 +204,15 @@ class AnnotationManager:
         self.contributor_session = None
         self.attributor = AnnotationAttributor()
         self._save_lock = RLock()
+
+    @property
+    def save_lock(self):
+        """Held for the whole of each save, which writes several files (mask image, metadata, boxes).
+
+        Take it to look at a project's annotation files between saves, never part-way through one:
+        the automatic upload of an assigned copy does (core.assigned_work.publish_work).
+        """
+        return self._save_lock
         
     def new_project(self, project_info):
         """Create a new project"""

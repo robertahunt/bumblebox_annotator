@@ -145,9 +145,13 @@ and submit buttons.
 In a downloaded assigned copy, contributors only need **Mark Finished** for the
 assigned mask task. Saved edits queue an upload after 30 idle seconds (checked
 every 10 seconds); completion requests an earlier attempt. Attempts are at least
-one minute apart. Transfers briefly pause editing in a cancellable progress dialog
-to protect the saved snapshot. They never start during a stroke or while saves
-are outstanding. Only changed annotation content is transferred, with existing
+one minute apart. An upload runs in the background: annotation and saving carry
+on, and the status line says "uploading...". (Until 2026-12-17 it paused editing
+behind a progress dialog for as long as it took.) Uploads never start during a
+stroke or while saves are outstanding. If a save lands while one is running, that
+attempt stops before anything is published, the work stays queued, and the next
+quiet moment uploads both; other shared-folder actions (download, manual upload)
+wait for a running upload. Only changed annotation content is transferred, with existing
 conflict checks and upload verification. No automatic merging or downloading is
 introduced in a contributor's copy; the director's project takes uploaded work in by
 itself ([Automatic Intake](assigned_work.md#automatic-intake)). Full-project/director backups still use the explicit backup workflow.
@@ -163,9 +167,9 @@ remains available in File for exceptional workflows, including older clients.
 
 Offline work stays in a hidden local outbox and resumes when that working copy is
 reopened and connected. **Continue Locally** pauses attempts until reconnecting.
-Conflicts stop automatic attempts and require director attention; cancellation
-pauses attempts until Retry Upload or the next launch. Closing or switching away
-from a project attempts the remaining upload and session-end report; an unavailable
+Conflicts stop automatic attempts and require director attention, until Retry
+Upload or the next launch. Closing or switching away from a project stops an
+upload that is running, then attempts the remaining upload and session-end report; an unavailable
 drive never turns local completion into a verified submission. Keep the local copy
 until it reports a verified upload.
 

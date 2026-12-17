@@ -757,7 +757,9 @@ class WorkspaceController(QObject):
 
     def autosave(self):
         window = self.window
-        if not window.project_path or window._sync_in_progress or not window.current_frame_modified:
+        # Saving carries on during an automatic background upload; only an operation with its own
+        # dialog holds it back.
+        if not window.project_path or window._sync_operation or not window.current_frame_modified:
             return
         if window.save_worker.save_queue.unfinished_tasks or getattr(window.canvas, 'is_drawing', False):
             self.save_timer.start()

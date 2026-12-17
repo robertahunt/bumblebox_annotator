@@ -1,12 +1,19 @@
-"""Coalesced assigned uploads and half-hour activity reports for an open project."""
+"""Coalesced assigned uploads and half-hour activity reports for an open project.
+
+Both run in the background while annotation carries on. Until 2026-12-17 an upload paused editing
+behind a progress dialog for as long as it took, which read as the app freezing every time work
+was backed up. Publishing checks the working copy's files before and after it reads them
+(core.assigned_work.publish_work), so a save that lands during an upload stops that attempt
+before anything is published (LocalFilesChanged) and the next attempt takes both.
+"""
 
 from copy import deepcopy
 from time import monotonic
 
-from PyQt6.QtCore import QObject, QTimer, Qt
+from PyQt6.QtCore import QObject, QTimer
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from core.assigned_work import publish_work, require_contributor
+from core.assigned_work import LocalFilesChanged, publish_work, require_contributor
 from core.project_sync import PROJECT_MARKER, SyncConflictError
 from core.work_session import WorkSession, publish_report
 from gui.lab_startup import working_locally
@@ -14,6 +21,8 @@ from gui.project_sync_dialog import OperationWorker, SyncProgressDialog, setting
 
 
 HEARTBEAT_SECONDS = 30 * 60
+# After a save interrupted an upload, wait at least this long before the next attempt.
+RETRY_AFTER_LOCAL_CHANGE_SECONDS = 15
 
 
 class AutomaticWork(QObject):
@@ -23,7 +32,6 @@ class AutomaticWork(QObject):
         self.session = None
         self.configuration = None
         self.worker = None
-        self.dialog = None
         self.last_report = self.last_attempt = 0.0
         self.due = 0.0
         self.blocked = False
@@ -77,6 +85,10 @@ class AutomaticWork(QObject):
 
     def pending(self):
         return bool(self.session and self.workflow.assigned() and self.session.data.get('pending'))
+
+    def uploading(self):
+        """An automatic upload is running in the background."""
+        return bool(self.worker and getattr(self.worker, 'upload', False))
 
     def queue_existing(self):
         """Recover older/external saved edits without inventing their edit timestamp."""
@@ -140,30 +152,28 @@ class AutomaticWork(QObject):
         self.last_report = now  # Also back off on failure; never hammer an unavailable mount.
         if upload:
             self.last_attempt = now
-            w._sync_in_progress = True
         operation = lambda progress, cancelled: self.transfer(
-            session, configuration, report, upload, progress, cancelled, self.window._assigned_upload_cache)
-        if upload:
-            # Publication needs a stable snapshot. A cancellable, non-blocking
-            # modal prevents strokes and dock/menu actions from racing that snapshot.
-            self.dialog = SyncProgressDialog('Upload Saved Annotations', operation, w)
-            self.dialog.setWindowModality(Qt.WindowModality.WindowModal)
-            worker = self.dialog.worker
-            self.dialog.show()
-        else:
-            worker = OperationWorker(operation, self)
+            session, configuration, report, upload, progress, cancelled, self.window._assigned_upload_cache,
+            self.window.annotation_manager.save_lock)
+        # No dialog: annotation and saving carry on. The window counts a running upload as a sync in
+        # progress (MainWindow._sync_in_progress), so other shared-folder actions wait for it.
+        worker = OperationWorker(operation, self)
         worker.upload = upload
         self.worker = worker
         worker.finished.connect(lambda: self.finished(worker, session))
         worker.start()
         self.workflow.update_save_status()
+        if upload:
+            w.refresh_backup_actions()
 
     @staticmethod
-    def transfer(session, configuration, report, upload, progress, cancelled, checksum_cache=None):
+    def transfer(session, configuration, report, upload, progress, cancelled, checksum_cache=None,
+                 local_lock=None):
         result = {}
         if upload:
             result['publication'] = publish_work(session.project, configuration, session.actor,
-                auto_ready=True, progress=progress, cancelled=cancelled, checksum_cache=checksum_cache)
+                auto_ready=True, progress=progress, cancelled=cancelled, checksum_cache=checksum_cache,
+                local_lock=local_lock)
             report = dict(report, pending=False, last_uploaded_at=report['report_created_at'],
                           ready=result['publication']['ready'], local_save_state='saved')
         try:
@@ -177,12 +187,17 @@ class AutomaticWork(QObject):
         if worker is not self.worker:
             return
         self.worker = None
-        if worker.upload:
-            self.window._sync_in_progress = False
         try:
-            if worker.error:
+            if isinstance(worker.error, (LocalFilesChanged, InterruptedError)):
+                # A save landed while the upload was reading, the shared project moved on meanwhile, or
+                # the app stopped the upload to close. Nothing was published and nothing is wrong: the
+                # work stays queued, and the next quiet moment tries again without the one-minute wait
+                # that follows a failed attempt.
+                self.last_attempt = 0.0
+                self.due = max(self.due, monotonic() + RETRY_AFTER_LOCAL_CHANGE_SECONDS)
+            elif worker.error:
                 session.failed(worker.error)
-                self.blocked = isinstance(worker.error, (SyncConflictError, ValueError, InterruptedError))
+                self.blocked = isinstance(worker.error, (SyncConflictError, ValueError))
                 self.workflow.shared_status.setText('Upload needs attention' if self.blocked else
                                                    'Drive unavailable; upload will retry')
                 self.workflow.shared_status.setToolTip(str(worker.error))
@@ -200,11 +215,10 @@ class AutomaticWork(QObject):
             self.workflow.shared_status.setText('Local upload receipt needs attention')
             self.workflow.shared_status.setToolTip(str(exc))
         finally:
-            if self.dialog and worker.upload:
-                self.dialog.deleteLater()
-                self.dialog = None
             worker.deleteLater()
             self.workflow.update_save_status()
+            if worker.upload:
+                self.window.refresh_backup_actions()
 
     def finish_session(self):
         """Close needs no separate submit decision; cancelled/offline work stays queued."""

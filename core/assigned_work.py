@@ -5,6 +5,7 @@ remain complete manifests: omitted local files are never interpreted as deletion
 """
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
@@ -906,6 +907,14 @@ def _recover_receipt(project, state, view):
     return state
 
 
+class LocalFilesChanged(ValueError):
+    """The working copy's files changed while an upload was reading them. Nothing was published.
+
+    Expected when an upload runs while annotation continues: a save landed in between. The next
+    attempt takes the newer files. Still a ValueError, as it was before it had its own type.
+    """
+
+
 class AssignedUploadCache:
     """Session-only checksums for one working copy, never a saved sync baseline."""
 
@@ -928,12 +937,12 @@ class AssignedUploadCache:
             progress(f'Reading local file contents {index}/{len(pending)}: {name}')
             record = file_record(_safe_child(project, name))
             if record is None:
-                raise ValueError('Local files changed while checking. Save and retry.')
+                raise LocalFilesChanged('Local files changed while checking. Save and retry.')
             local[name] = record
         if cancelled():
             raise InterruptedError('Publishing cancelled; local work remains saved.')
         if inventory != _inventory(project, True, with_identity=True):
-            raise ValueError('Local files changed while checking. Save and retry.')
+            raise LocalFilesChanged('Local files changed while checking. Save and retry.')
         # Only remember a stable read. Size/mtime alone miss same-size replacements
         # or edits whose mtime was restored; inventory also contains ctime/dev/inode.
         self.scope, self.inventory = scope, dict(inventory)
@@ -942,7 +951,20 @@ class AssignedUploadCache:
 
 
 def publish_work(project, configuration, contributor, ready=(), progress=None, cancelled=None,
-                 *, checksum_cache=None, auto_ready=False):
+                 *, checksum_cache=None, auto_ready=False, local_lock=None):
+    """Publish an assigned copy's changed annotations as a new shared version.
+
+    The working copy may be saved to while this runs. Its files are listed at the start, and listed
+    again several times up to just before the new version is written; any difference stops the upload
+    with LocalFilesChanged and nothing is published. What is published is therefore exactly the files
+    as first listed.
+
+    local_lock: a lock (context manager) held while the first and the last of those listings are taken.
+    A caller that lets saving carry on passes the lock each save holds (AnnotationManager.save_lock). A
+    save writes several files, and a listing taken part-way through one would describe a frame that
+    never existed (new mask image, old metadata); with the lock both listings fall between saves.
+    """
+    local_lock = local_lock if local_lock is not None else nullcontext()
     project = Path(project).resolve()
     state = require_contributor(project, contributor)
     if not state or state['root_id'] != configuration['root_id']:
@@ -966,7 +988,14 @@ def publish_work(project, configuration, contributor, ready=(), progress=None, c
                 raise SyncConflictError('Published work changed in video ' + video +
                                         '. No annotations were overwritten; ask the coordinator to reconcile both copies.')
         progress('Checking local file metadata for changes...')
-        inventory = _inventory(project, True, with_identity=True)
+        with local_lock:
+            inventory = _inventory(project, True, with_identity=True)
+
+        def local_unchanged():
+            """Whether the working copy is still as first listed, looked at between saves."""
+            with local_lock:
+                return inventory == _inventory(project, True, with_identity=True)
+
         cache = checksum_cache if checksum_cache is not None else AssignedUploadCache()
         local = cache.read(project, state, inventory, progress, cancelled)
         files = dict(incoming)
@@ -1018,8 +1047,8 @@ def publish_work(project, configuration, contributor, ready=(), progress=None, c
         if not auto_ready and files == incoming and set(ready) == previous_ready:
             statuses = [assignment_status(view, entry)[1] for entry in assignments.values()]
             if all(statuses):
-                if inventory != _inventory(project, True, with_identity=True):
-                    raise ValueError('Local files changed while publishing. Save and retry.')
+                if not local_unchanged():
+                    raise LocalFilesChanged('Local files changed while publishing. Save and retry.')
                 return {'path': str(current['manifest_path'].parent), 'copied_files': 0, 'ready': ready,
                         'unchanged': True, 'uploaded_videos': [], 'changed_videos': []}
         missing = {}
@@ -1050,12 +1079,15 @@ def publish_work(project, configuration, contributor, ready=(), progress=None, c
                 else:
                     shutil.copy2(source, temporary)
                 if file_record(temporary) != files[name]:
+                    if inventory != _inventory(project, True, with_identity=True):
+                        # Saved again between being read and being copied: not a damaged copy.
+                        raise LocalFilesChanged('Local files changed while publishing. Save and retry.')
                     raise ValueError('Changed annotation failed verification: ' + name)
                 temporary.replace(target)
             finally:
                 temporary.unlink(missing_ok=True)
         if inventory != _inventory(project, True, with_identity=True):
-            raise ValueError('Local files changed while publishing. Save and retry.')
+            raise LocalFilesChanged('Local files changed while publishing. Save and retry.')
         _check_owned(read_assignments(view), assignments, contributor)
         if (_digest(current['manifest_path']) != current['manifest_hash'] or
                 _digest(base['manifest_path']) != base['manifest_hash']):
@@ -1082,7 +1114,10 @@ def publish_work(project, configuration, contributor, ready=(), progress=None, c
                 # Keep unchanged submissions from the older manual workflow;
                 # adopting automation must not undo a director's prior acceptance.
                 ready = sorted(previous_ready | newly_ready)
-            if inventory != _inventory(project, True, with_identity=True) or view.heads() != heads or cancelled():
+            # The last look at the working copy before the version is written.
+            if not local_unchanged():
+                raise LocalFilesChanged('Local or shared files changed during the annotation summary. Save and retry.')
+            if view.heads() != heads or cancelled():
                 raise ValueError('Local or shared files changed during the annotation summary. Save and retry.')
             if auto_ready and files == incoming and set(ready) == previous_ready:
                 return {'path': str(current['manifest_path'].parent), 'copied_files': 0, 'ready': ready,

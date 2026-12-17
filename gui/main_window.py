@@ -296,6 +296,22 @@ class MainWindow(QMainWindow):
         self._assigned_upload_cache = AssignedUploadCache()
         self.workflow = WorkspaceController(self, QSettings())
     
+    @property
+    def _sync_in_progress(self):
+        """A shared-folder operation is running, so another must not start.
+
+        Either one with its own dialog (_sync_operation), or an assigned copy's automatic upload,
+        which runs in the background while annotation and saving carry on (gui/automatic_work.py).
+        """
+        if getattr(self, '_sync_operation', False):
+            return True
+        automatic = getattr(getattr(self, 'workflow', None), 'automatic_work', None)
+        return bool(automatic and automatic.uploading())
+
+    @_sync_in_progress.setter
+    def _sync_in_progress(self, value):
+        self._sync_operation = bool(value)
+
     def on_save_error(self, error_msg):
         """Handle save errors from background thread"""
         print(f"Background save error: {error_msg}")
@@ -13923,7 +13939,8 @@ class MainWindow(QMainWindow):
             
     def closeEvent(self, event):
         """Handle window close event"""
-        if self._sync_in_progress:
+        # A background upload does not hold the window open: prepare_close stops it and uploads what is left.
+        if self._sync_operation:
             event.ignore()
             return
         if not self.workflow.prepare_close():
