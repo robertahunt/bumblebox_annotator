@@ -12,7 +12,8 @@ from core.annotation_work import (KEYPOINT_TASKS, TASKS, local_index, mark_finis
 from core.assigned_work import workspace
 from gui.assigned_review import AssignedReviewViews
 from gui.project_sync_dialog import OperationWorker, SyncProgressDialog
-from gui.video_browsing import SORT_ROLE, STATE_NAMES, STATUS_ROLE, status_count, status_icon
+from gui.video_browsing import (SORT_ROLE, STATE_NAMES, STATUS_ROLE, keep_in_view, status_count, status_icon,
+                                videos_in_view)
 
 
 def task_combo(parent=None, *, keypoints=False):
@@ -424,6 +425,7 @@ class AnnotationWorkBrowser(QObject):
         assignments = state['assignments'] if state else (
             w.video_browser.my_work if w.video_browser.only_mine.isChecked() else {})
         self.review.set_context(w.project_path, getattr(w, 'contributor_session', None), assignments)
+        in_view = videos_in_view(w.video_list)  # hiding rows or re-sorting must not move what is on screen
         visible_count = 0
         for row in range(w.video_list.count()):
             item = w.video_list.item(row)
@@ -461,6 +463,7 @@ class AnnotationWorkBrowser(QObject):
                 item.setSelected(False)
             item.setData(SORT_ROLE, w.video_browser.key(video, item.data(Qt.ItemDataRole.UserRole + 42) or 0))
         w.video_list.sortItems(Qt.SortOrder.AscendingOrder)
+        keep_in_view(w.video_list, in_view)
         self.review.update_labels(visible_count)
         video, frame, entry = self.current()
         summary = self.summary(entry, task, [frame])

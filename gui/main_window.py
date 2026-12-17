@@ -71,7 +71,7 @@ from .tracking_validation_dialog import TrackingValidationConfigDialog, Tracking
 from .tracking_validation_worker import TrackingValidationWorker
 from .project_overview_dialog import ProjectOverviewDialog
 from .video_browsing import (SPLIT_ROLE, OneLineDelegate, VideoBrowserControls, VideoListItem,
-                             VideoRowColors, VideoRowDelegate)
+                             VideoRowColors, VideoRowDelegate, keep_in_view, videos_in_view)
 from .workspaces import WorkspaceController
 from core.video_processor import VideoProcessor
 from core.annotation import AnnotationManager
@@ -3274,6 +3274,7 @@ class MainWindow(QMainWindow):
         """Update the video list with all videos in the project"""
         selected_video_ids = set()
         current_list_video_id = None
+        in_view, hidden_before = [], {}
         if hasattr(self, 'video_list'):
             selected_video_ids = {
                 item.data(Qt.ItemDataRole.UserRole)
@@ -3283,6 +3284,10 @@ class MainWindow(QMainWindow):
             current_item = self.video_list.currentItem()
             if current_item is not None:
                 current_list_video_id = current_item.data(Qt.ItemDataRole.UserRole)
+            # The rebuilt list keeps the rows on screen and the filters' hidden rows; the filters run again later.
+            in_view = videos_in_view(self.video_list)
+            hidden_before = {self.video_list.item(row).data(Qt.ItemDataRole.UserRole): self.video_list.item(row).isHidden()
+                             for row in range(self.video_list.count())}
         self.video_list.clear()
         
         if not self.project_path:
@@ -3437,6 +3442,8 @@ class MainWindow(QMainWindow):
                 item = self.video_list.item(index)
                 item.setData(Qt.ItemDataRole.UserRole + 42, index)
                 video_id = item.data(Qt.ItemDataRole.UserRole)
+                if hidden_before.get(video_id) and video_id != self.current_video_id:
+                    item.setHidden(True)
                 if video_id == restore_current_id:
                     current_item_to_restore = item
                 if video_id in selected_video_ids:
@@ -3448,6 +3455,7 @@ class MainWindow(QMainWindow):
                     item.setSelected(
                         item.data(Qt.ItemDataRole.UserRole) in selected_video_ids
                     )
+            keep_in_view(self.video_list, in_view)
         finally:
             self.video_list.blockSignals(False)
 

@@ -203,6 +203,32 @@ class VideoMetadataWorker(OperationWorker):
         self.requestInterruption()
 
 
+def videos_in_view(view):
+    """The videos whose rows are on screen in a video list, top first."""
+    area = view.viewport().rect()
+    videos = []
+    for row in range(view.count()):
+        item = view.item(row)
+        if not item.isHidden() and view.visualItemRect(item).intersects(area):
+            videos.append(item.data(Qt.ItemDataRole.UserRole))
+    return videos
+
+
+def keep_in_view(view, videos):
+    """Scroll a video list back to where it was: the first of `videos` still listed goes to the top.
+
+    Rebuilding, filtering or re-sorting the list otherwise leaves it at the same scroll offset over different
+    rows, so clicking a video made the list jump to others further down (2026-12-06).
+    """
+    rows = {view.item(row).data(Qt.ItemDataRole.UserRole): view.item(row) for row in range(view.count())}
+    for video in videos:
+        item = rows.get(video)
+        if item is not None and not item.isHidden():
+            view.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtTop)
+            return item
+    return None
+
+
 class VideoListItem(QListWidgetItem):
     def __lt__(self, other):
         return self.data(SORT_ROLE) < other.data(SORT_ROLE)
