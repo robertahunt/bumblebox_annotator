@@ -430,11 +430,12 @@ over a recording's frames. Turn it on with **View > Show Brood Map** (Ctrl+Shift
   composites share the 4056 × 3040 pixel grid, so the map needs no shifting.
 - **Which project:** the nest map project the labeler was last left in. Choose another with
   **View > Brood Map Project...**.
-- **What is drawn:** only the brood and nest components: egg patches and eggs, larvae,
-  pupae, queen brood, and wax, nectar and empty pots and pollen balls.
+- **What is drawn:** the brood and nest components: egg patches and eggs, larvae, pupae,
+  queen brood, and wax, nectar and empty pots.
+  - Also drawn: pollen balls and the nectar source. They aren't nest, so a hive mask
+    shouldn't cover them, but they're useful to see.
   - Left out: the nest and arena outlines, since the hive mask is the nest outline.
-  - Also left out: the probes, the nectar source, the calibration line and ejected larvae,
-    which are not nest.
+  - Also left out: the probes, the calibration line and ejected larvae.
 - **How it looks:** thin outlines in this labeler's colours, with a dark edge so they show
   on pale wax and on bees.
 - **Editing:** the outlines take no clicks, so every annotation tool works through them.

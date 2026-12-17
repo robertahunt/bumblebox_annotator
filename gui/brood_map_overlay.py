@@ -1,7 +1,7 @@
 """The brood map of a recording's colony-day drawn over its frames in the main annotator (owner's request,
 2026-12-08).
 
-View > Show Brood Map draws the brood and nest components of the colony-day's brood map (core/brood_map_overlay.py)
+View > Show Brood Map draws the brood, pots, pollen balls and nectar source of the colony-day's brood map (core/brood_map_overlay.py)
 as thin outlines over the frame, in the Nest Map Labeler's colours, so a hive mask can be drawn or checked against
 them. The outlines take no clicks: every annotation tool works through them as before. The map comes from the
 nest map project the labeler was last left in, or one chosen with View > Brood Map Project. It is read again
@@ -126,8 +126,9 @@ class BroodMapLayer(QObject):
         self.show_action.setChecked(_setting_flag(self.settings.value(SHOW_KEY), False))
         self.show_action.setShortcut('Ctrl+Shift+N')
         self.show_action.setToolTip(
-            "Outline the brood and nest components of this recording's colony-day brood map (from the nest map "
-            "project) over the frame, to draw or check the hive mask against them. They take no clicks.")
+            "Outline the brood, pots, pollen balls and nectar source of this recording's colony-day brood map "
+            "(from the nest map project) over the frame, to draw or check the hive mask against them. Pollen balls "
+            "and the nectar source are not nest. The outlines take no clicks.")
         self.show_action.toggled.connect(self._toggled)
         self.project_action = QAction('Brood Map &Project...', window)
         self.project_action.setToolTip('Choose the nest map project whose brood maps are shown '
@@ -231,4 +232,4 @@ class BroodMapLayer(QObject):
         self._watch(found[0])
         self.item = BroodMapItem(shapes, image.boundingRect())
         self.canvas.scene.addItem(self.item)
-        self._tell(f'Brood map: {found[0].name}, {len(shapes)} brood and nest components')
+        self._tell(f'Brood map: {found[0].name}, {len(shapes)} outlines (brood, pots, pollen balls, nectar source)')

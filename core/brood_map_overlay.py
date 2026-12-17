@@ -6,9 +6,11 @@ median composite (col_17-2021-06-19-nest_image.json), on the same 4056 x 3040 pi
 recording of that colony-day (col_17-2021-06-19_14-00-01) can therefore show the map over its frames, so a hive
 mask can be drawn or checked against the brood and nest components it should cover.
 
-Only the brood and nest components are shown. The nest and arena outlines are left out because the hive mask is
-the nest outline (the owner: the hive mask is the more accurate one); probes, the nectar source, the calibration
-line and ejected larvae are not nest. Read only: maps are edited in the Nest Map Labeler.
+Shown: the brood and nest components, and pollen balls and the nectar source. Those two are not nest (the owner,
+2026-12-08), so a hive mask should not cover them, but they stay as useful visual information. The nest and arena
+outlines are left out because the hive mask is the nest outline (the owner: the hive mask is the more accurate
+one); probes, the calibration line and ejected larvae are not nest. Read only: maps are edited in the Nest Map
+Labeler.
 """
 from __future__ import annotations
 
@@ -31,7 +33,8 @@ SHOWN_LABELS = (
     'Wax pots (circles)',
     'full nectar pot (circles)',
     'empty wax pots (circles)',
-    'pollen balls (circles)',
+    'pollen balls (circles)',  # not nest, but shown as visual information
+    'nectar source (circle)',  # not nest, but shown as visual information
 )
 # A recording is named after its day folder and start time: col_17-2021-06-19_14-00-01.
 _RECORDING = re.compile(r'^(.+?)_(\d{2})-(\d{2})-(\d{2})$')

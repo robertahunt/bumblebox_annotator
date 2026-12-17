@@ -17,7 +17,7 @@ from gui.canvas import ImageCanvas
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 LABELS = ['Arena perimeter (polygon)', 'Nest perimeter (polygon)', 'Eggs perimeter (polygons)', 'Eggs (points)',
-          'Larvae (circles)', 'Pupae (circles)', 'left temp probe (rectangle)',
+          'Larvae (circles)', 'Pupae (circles)', 'nectar source (circle)', 'left temp probe (rectangle)',
           'Ejected larvae 1, start of cooling (points)']
 
 
@@ -31,6 +31,7 @@ MAP = [
     _shape('Larvae (circles)', 'circle', [[200, 120], [200, 140]]),
     _shape('Eggs perimeter (polygons)', 'polygon', [[10, 10], [60, 10], [60, 50]]),
     _shape('Eggs (points)', 'point', [[30, 25]]),
+    _shape('nectar source (circle)', 'circle', [[350, 250], [370, 250]]),  # not nest, but drawn
     _shape('Nest perimeter (polygon)', 'polygon', [[0, 0], [290, 0], [290, 190], [0, 190]]),
     _shape('left temp probe (rectangle)', 'rectangle', [[150, 150], [170, 170]]),
     _shape('Ejected larvae 1, start of cooling (points)', 'point', [[280, 180]]),
@@ -69,16 +70,16 @@ def test_only_the_whole_day_map_is_found_and_only_brood_and_nest_components_are_
     shapes = maps.shapes(path)
     assert [(s.label, s.kind) for s in shapes] == [
         ('Pupae (circles)', 'circle'), ('Larvae (circles)', 'circle'),
-        ('Eggs perimeter (polygons)', 'polygon'), ('Eggs (points)', 'point')]
+        ('Eggs perimeter (polygons)', 'polygon'), ('Eggs (points)', 'point'), ('nectar source (circle)', 'circle')]
     assert all(s.label in SHOWN_LABELS for s in shapes)
     assert shapes[0].points == ((100.0, 100.0), 30.0)
-    assert [s.label_index for s in shapes] == [5, 4, 2, 3]  # places in the project's labelmerc
+    assert [s.label_index for s in shapes] == [5, 4, 2, 3, 6]  # places in the project's labelmerc
 
 
 def test_a_map_is_read_again_after_it_changes_and_a_new_map_is_found(project):
     maps = BroodMaps(project)
     path = maps.map_for('col_17-2021-06-19_14-00-01')
-    assert len(maps.shapes(path)) == 4
+    assert len(maps.shapes(path)) == 5
     path.write_text(json.dumps({'shapes': MAP[:1]}))
     later = time.time() + 5
     os.utime(path, (later, later))
@@ -121,7 +122,7 @@ def test_the_map_is_drawn_over_every_frame_of_its_day_while_shown(window):
     assert _items(window) == []
     window.layer.show_action.setChecked(True)
     [item] = _items(window)
-    assert len(item.shapes) == 4 and 'col_17-2021-06-19-nest_image.json' in window.layer.message
+    assert len(item.shapes) == 5 and 'col_17-2021-06-19-nest_image.json' in window.layer.message
     window.canvas.load_image(np.zeros((300, 400), np.uint8))  # the next frame clears the scene: drawn again
     assert len(_items(window)) == 1
     window.current_video_id = 'col_17-2021-06-20_14-00-01'
