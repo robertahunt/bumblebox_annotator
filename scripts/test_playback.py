@@ -202,31 +202,40 @@ class PlaybackTests(unittest.TestCase):
         # The tag lookup is the first step of rebuilding the instance list.
         w._get_instance_to_aruco_map = lambda: listed.append(w.is_playing) or real_tags()
         w.annotation_manager.load_video_annotations = lambda *a: read.append(w.is_playing) or real_read(*a)
+        w._kept_video_annotations = None
         self.go_to(1)
         self.go_to(0)
-        self.assertEqual(read, [False, False])  # ordinary navigation reads them every time
+        self.assertEqual(read, [False])          # once for the video, playing or not
         listed.clear()
         read.clear()
         w.play_button.click()
         self.assertFalse(w.instance_list.isEnabled())
         self.wait_until_stopped()
         self.assertEqual(self.shown[-3:], [1, 2, 3])
-        self.assertEqual(read, [True])           # once for the three frames played
+        self.assertEqual(read, [])               # not again for the three frames played
         self.assertEqual(listed, [False])        # the list was rebuilt once, after stopping
         self.assert_stopped()
 
-    def test_edits_while_playing_drop_the_kept_video_wide_masks(self):
+    def test_video_wide_masks_saved_while_playing_are_read_again(self):
         w = self.window
         read = []
         real_read = w.annotation_manager.load_video_annotations
         w.annotation_manager.load_video_annotations = lambda *a: read.append(1) or real_read(*a)
+        w._kept_video_annotations = None
         w.start_playback()
         w._play_next_frame()
         self.assertEqual(len(read), 1)
-        w.current_frame_modified = True  # an edit made while playing is saved on the way to the next frame
-        with patch.object(w, '_save_annotation_sources'):
-            w._play_next_frame()
-        self.assertEqual(len(read), 2)
+        w._play_next_frame()
+        self.assertEqual(len(read), 1)  # kept from one frame to the next
+        # An edit made while playing is saved on the way to the next frame: the kept copy is then old.
+        pollen = np.zeros((64, 96), np.uint8)
+        pollen[10:20, 10:30] = 255
+        w.annotation_manager.save_video_annotations(
+            w.project_path, 'video', [{'mask_id': 9, 'category': 'pollen', 'mask': pollen, 'source': 'manual'}])
+        read.clear()  # the save itself may read the old file to see what changed
+        w._play_next_frame()
+        self.assertEqual(len(read), 1)
+        self.assertEqual(int(np.count_nonzero(w.canvas.pollen_mask)), 200)
         w.stop_playback()
         self.assert_stopped()
 
@@ -243,7 +252,6 @@ class PlaybackTests(unittest.TestCase):
     def test_closing_while_playing_stops_playback(self):
         w = self.window
         w.play_button.click()
-        self.assertGreater(gc.get_freeze_count(), 0)
         with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Discard):
             w.close()
         self.assertFalse(w.is_playing)

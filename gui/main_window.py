@@ -16,6 +16,7 @@ from PyQt6.QtGui import QAction, QKeySequence, QActionGroup
 from pathlib import Path
 from datetime import datetime
 import gc
+from copy import deepcopy
 import queue
 import time
 import json
@@ -74,7 +75,7 @@ from .video_browsing import (SPLIT_ROLE, OneLineDelegate, VideoBrowserControls, 
                              VideoRowColors, VideoRowDelegate, keep_in_view, videos_in_view)
 from .workspaces import WorkspaceController
 from core.video_processor import VideoProcessor
-from core.annotation import AnnotationManager
+from core.annotation import AnnotationManager, video_wide_files_signature
 from core.annotation_snapshot import AnnotationSnapshot, SnapshotSave
 from core.categories import CATEGORIES, DISPLAY_CATEGORIES, BROOD_ANNOTATION_CATEGORIES, BROOD_SHORT_LABELS, BROOD_MODEL_LABEL, category_label, training_categories
 from gui.category_menu import add_category_menu_actions
@@ -276,7 +277,7 @@ class MainWindow(QMainWindow):
         self.play_timer.timeout.connect(self._play_next_frame)
         self.is_playing = False
         self._play_from_start = False
-        self._play_video_annotations = None  # (video_id, video-wide annotations) while playing
+        self._kept_video_annotations = None  # (what was read, video-wide annotations): _video_level_annotations
         
         # Initialize instance tracker for ID matching across frames
         self.tracker = InstanceTracker()
@@ -5847,7 +5848,6 @@ class MainWindow(QMainWindow):
 
             # Auto-save current frame annotations before loading new frame (only if modified)
             if self.current_frame_idx != idx and self.project_path and self.current_frame_modified:
-                self._play_video_annotations = None  # this save may change the video-wide masks
                 try:
                     if old_video_id:  # Only save if we know the video
                         # Update video next_mask_id tracking
@@ -5919,11 +5919,12 @@ class MainWindow(QMainWindow):
                 self.canvas.set_bee_color_context((str(self.project_path), self.current_video_id))
                 self.canvas.load_image(image_to_load, preserve_view=preserve_canvas_view)
                 self._apply_video_physical_scale(self.current_video_id)
-                
-                # Force garbage collection after loading to free memory from old frame
-                import gc
-                gc.collect()
-                
+
+                # No forced garbage collection here. The old frame's arrays are freed as soon as nothing
+                # refers to them; a collection walks every object in the program (about 65 ms each, two
+                # per frame change) and found nothing to free (0 objects on a typical call, the same
+                # memory in use with and without over 80 frame changes; measured 2026-12-17).
+
                 # Debug: Print memory info
                 if self.canvas.current_image is not None:
                     img_shape = self.canvas.current_image.shape
@@ -6112,12 +6113,8 @@ class MainWindow(QMainWindow):
         self.play_button.setText("\u23f8 Pause")
         # On the last frame there is nothing left to play, so start again from the first.
         self._play_from_start = self._get_next_frame_index() is None
-        self._play_video_annotations = None
         # The instance list is not kept up while playing (update_instance_list_from_canvas).
         self.instance_list.setEnabled(False)
-        # Every frame load forces garbage collections that walk all objects in the
-        # program. Set aside what exists now so they stay quick until playback stops.
-        gc.freeze()
         self.play_timer.start(self.PLAY_MIN_GAP_MS)
 
     def stop_playback(self):
@@ -6127,8 +6124,6 @@ class MainWindow(QMainWindow):
         self.is_playing = False
         self.play_button.setText("\u25b6 Play")
         self._play_from_start = False
-        self._play_video_annotations = None
-        gc.unfreeze()
         self.instance_list.setEnabled(True)
         self.update_instance_list_from_canvas()
 
@@ -6157,18 +6152,33 @@ class MainWindow(QMainWindow):
             self.play_timer.start(max(self.PLAY_MIN_GAP_MS, self.PLAY_INTERVAL_MS - elapsed))
 
     def _video_level_annotations(self, video_id):
-        """Video-wide annotations for a frame load.
+        """Video-wide annotations (hive, pollen, chamber, shared brood) and ArUco links for a frame load.
 
-        They are the same on every frame, so playback reads them from disk once
-        per video instead of once per frame. Any edit drops the copy (load_frame).
+        They are the same on every frame of a video, and reading them means decoding a full-frame image
+        per category (about 70 ms for a hive and a pollen mask). The current video's are kept and used
+        again for as long as its shared files are the ones that were read: same size, modification time
+        and inode, and no save of shared files by this app since (AnnotationManager.video_wide_saves).
+        Each call gets its own copy of everything but the mask arrays, which are read-only.
         """
-        kept = self._play_video_annotations
-        if self.is_playing and kept is not None and kept[0] == video_id:
-            return kept[1]
-        loaded = self.annotation_manager.load_video_annotations(self.project_path, video_id)
-        self._play_video_annotations = (video_id, loaded) if self.is_playing else None
-        return loaded
-            
+        manager = self.annotation_manager
+        read = (str(self.project_path), video_id, manager.video_wide_saves,
+                video_wide_files_signature(self.project_path, video_id))
+        kept = self._kept_video_annotations
+        if kept is None or kept[0] != read:
+            annotations, aruco_tracking = manager.load_video_annotations(self.project_path, video_id)
+            for annotation in annotations:
+                if isinstance(annotation.get('mask'), np.ndarray):
+                    annotation['mask'].flags.writeable = False
+            kept = self._kept_video_annotations = (read, (annotations, aruco_tracking))
+        annotations, aruco_tracking = kept[1]
+        copies = []
+        for annotation in annotations:
+            copied = deepcopy({key: value for key, value in annotation.items() if key != 'mask'})
+            if 'mask' in annotation:
+                copied['mask'] = annotation['mask']
+            copies.append(copied)
+        return copies, deepcopy(aruco_tracking)
+
     def on_tool_changed(self, tool_name):
         """Handle tool change"""
         self.canvas.set_tool(tool_name)

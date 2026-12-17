@@ -29,6 +29,37 @@ def serialized_save(method):
     return save
 
 
+def video_wide_save(method):
+    """A save that writes a video's shared files: counted, so a copy read earlier is known to be old."""
+    @wraps(method)
+    def save(self, *args, **kwargs):
+        self.video_wide_saves += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self.video_wide_saves += 1
+    return save
+
+
+def video_wide_files_signature(project_path, video_id):
+    """What identifies the contents of a video's shared annotation files without reading them:
+    each file's size, modification time and inode (None for a file that is not there)."""
+    project_path = Path(project_path)
+    png_dir = project_path / 'annotations/png' / video_id
+    paths = [project_path / 'annotations/json' / video_id / 'video_annotations.json',
+             png_dir / 'video_annotations.png']
+    paths += [png_dir / f'video_annotations_{category}.png' for category in SHARED_MASK_CATEGORIES]
+    signature = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            signature.append(None)
+        else:
+            signature.append((stat.st_size, stat.st_mtime_ns, stat.st_ino))
+    return tuple(signature)
+
+
 def sanitize_for_json(obj):
     """Recursively sanitize data for JSON serialization
     
@@ -204,6 +235,7 @@ class AnnotationManager:
         self.contributor_session = None
         self.attributor = AnnotationAttributor()
         self._save_lock = RLock()
+        self.video_wide_saves = 0  # goes up when a save of a video's shared files starts and when it ends
 
     @property
     def save_lock(self):
@@ -1174,6 +1206,7 @@ class AnnotationManager:
         return output_path
 
     @serialized_save
+    @video_wide_save
     def save_video_annotations(self, project_path, video_id, annotations,
                                contributor=_ACTIVE_CONTRIBUTOR):
         """Save video-level annotations (chamber, hive, pollen and, where shared, brood).
@@ -1415,6 +1448,7 @@ class AnnotationManager:
         return annotations, aruco_tracking
 
     @serialized_save
+    @video_wide_save
     def update_aruco_tracking(self, project_path, video_id, aruco_id, instance_id):
         """Update video-level ArUco tracking mapping.
         
@@ -1490,6 +1524,7 @@ class AnnotationManager:
             raise e
     
     @serialized_save
+    @video_wide_save
     def remove_aruco_tracking(self, project_path, video_id, aruco_id):
         """Remove an ArUco tracking entry from video-level tracking.
         
@@ -1556,6 +1591,7 @@ class AnnotationManager:
                 raise e
     
     @serialized_save
+    @video_wide_save
     def clear_all_aruco_tracking(self, project_path, video_id):
         """Clear all ArUco tracking entries for a video.
         

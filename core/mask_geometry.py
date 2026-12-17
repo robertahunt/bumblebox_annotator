@@ -32,6 +32,31 @@ def measure_mask(mask):
                         (x + moments['m10'] / area, y + moments['m01'] / area))
 
 
+def write_mask_into(labels, mask, instance_id):
+    """labels[mask > 0] = instance_id, touching only the mask's bounding box.
+
+    A frame's annotations arrive as one full-frame mask per instance. Writing each into the ID array
+    the plain way reads and writes the whole frame per instance (about 12 ms each on a 4056 x 3040
+    frame, 0.4 s for 32 instances); finding the box first takes under 1 ms and the rest is the size
+    of the instance.
+    """
+    if mask.ndim == 2 and mask.dtype in (np.uint8, np.bool_):
+        if mask.flags.c_contiguous:
+            x, y, width, height = cv2.boundingRect(mask.view(np.uint8))
+        elif mask.flags.f_contiguous:
+            # Masks decoded from COCO RLE are stored column by column. Their transpose is an ordinary
+            # row-by-row array, which OpenCV reads in place; the mask itself it would first copy.
+            y, x, height, width = cv2.boundingRect(mask.T.view(np.uint8))
+        else:
+            labels[mask > 0] = instance_id
+            return
+        if width and height:
+            region = (slice(y, y + height), slice(x, x + width))
+            labels[region][mask[region] > 0] = instance_id
+        return
+    labels[mask > 0] = instance_id
+
+
 def locate_instances(mask):
     """{instance ID: (row slice, column slice)} for every instance, from one pass.
 

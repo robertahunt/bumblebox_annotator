@@ -50,8 +50,6 @@ class FrameCache:
             frame_idx: Frame index
             image: Numpy array (grayscale or RGB)
         """
-        import gc
-        
         with self.lock:
             # If already exists, update it
             if frame_idx in self.cache:
@@ -65,9 +63,9 @@ class FrameCache:
                 # Evict oldest if at capacity BEFORE adding new one
                 if len(self.cache) >= self.max_size:
                     evicted_idx, evicted_image = self.cache.popitem(last=False)
-                    # Explicitly delete evicted image and force garbage collection
+                    # Freed as soon as nothing refers to it; no forced collection (it walks every
+                    # object in the program, about 65 ms, while holding this lock).
                     del evicted_image
-                    gc.collect()
                     print(f"Frame cache: evicted frame {evicted_idx} to make room for frame {frame_idx}")
                 
                 # Add new entry

@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import QApplication, QGraphicsPathItem, QMessageBox
 
 from core.categories import BROOD_CATEGORIES
 from core.mask_geometry import (MAX_LOCATED_ID, MaskGeometry, MaskGeometryCache, locate_instances,
-                                measure_mask)
+                                measure_mask, write_mask_into)
 from gui.canvas import ImageCanvas
 from gui.main_window import MainWindow
 
@@ -126,6 +126,45 @@ class MaskGeometryTests(unittest.TestCase):
                     m[y:y + int(rng.integers(1, 25)), x:x + int(rng.integers(1, 25))] = label
             cases[f'random {n}'] = m
         return cases
+
+    def test_writing_a_mask_within_its_bounding_box_changes_exactly_the_same_pixels(self):
+        """write_mask_into(labels, mask, id) must equal labels[mask > 0] = id for every kind of mask."""
+        rng = np.random.default_rng(3)
+        shape = (90, 130)
+
+        def blob():
+            mask = np.zeros(shape, np.uint8)
+            y, x = rng.integers(0, 60), rng.integers(0, 90)
+            mask[y:y + rng.integers(1, 30), x:x + rng.integers(1, 40)] = 255
+            return mask
+
+        stray = blob()
+        stray[0, 0] = stray[-1, -1] = 1  # far corners: the box is the whole frame
+        column_major = np.asfortranarray(blob())  # as pycocotools decodes a COCO RLE
+        self.assertFalse(column_major.flags.c_contiguous)
+        strided = np.repeat(blob(), 2, axis=1)[:, ::2]
+        self.assertFalse(strided.flags.c_contiguous or strided.flags.f_contiguous)
+        cases = {
+            'uint8 rows': blob(), 'uint8 columns': column_major, 'bool rows': blob() > 0,
+            'bool columns': np.asfortranarray(blob() > 0), 'strided': strided,
+            'int32': blob().astype(np.int32), 'uint16': blob().astype(np.uint16),
+            'empty': np.zeros(shape, np.uint8), 'full': np.ones(shape, np.uint8), 'stray pixels': stray,
+            'one pixel': (np.arange(shape[0] * shape[1]).reshape(shape) == 4321).astype(np.uint8),
+            'last row and column': np.pad(np.ones((1, 1), np.uint8), ((shape[0] - 1, 0), (shape[1] - 1, 0))),
+            'three channels': np.repeat(blob()[:, :, None], 3, axis=2),
+        }
+        for name, mask in cases.items():
+            with self.subTest(name):
+                expected = rng.integers(0, 6, shape if mask.ndim == 2 else mask.shape).astype(np.int32)
+                labels = expected.copy()
+                expected[mask > 0] = 7
+                write_mask_into(labels, mask, 7)
+                np.testing.assert_array_equal(labels, expected)
+        read_only = blob()
+        read_only.flags.writeable = False
+        labels = np.zeros(shape, np.int32)
+        write_mask_into(labels, read_only, 3)
+        self.assertEqual(int((labels == 3).sum()), int((read_only > 0).sum()))
 
     def test_one_pass_gives_the_same_ids_and_measurements_as_one_at_a_time(self):
         for name, source in self.awkward_arrays().items():

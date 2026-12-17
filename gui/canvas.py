@@ -20,7 +20,7 @@ from pathlib import Path
 import cv2
 import time
 from core.mask_editing import enclosed_mask_region
-from core.mask_geometry import MaskGeometryCache, measure_mask
+from core.mask_geometry import MaskGeometryCache, measure_mask, write_mask_into
 from core.instance_colors import contrasting_instance_colors, random_vivid_color, vivid_color
 from gui.keypoint_layer import KeypointLayer
 from gui.magnifier import CursorViews
@@ -3363,9 +3363,8 @@ class ImageCanvas(QGraphicsView):
             mask_array = getattr(self, mask_attr)
             if mask_array is None:
                 continue
-            instance_ids = np.unique(mask_array)
-            instance_ids = instance_ids[instance_ids > 0]
-            for instance_id in instance_ids:
+            # The one scan that finds every instance; the instance list and the overlay reuse it.
+            for instance_id in self._stored_instance_ids(category, mask_array):
                 appearances.setdefault(int(instance_id), []).append(category)
 
         removed_messages = []
@@ -4337,11 +4336,7 @@ class ImageCanvas(QGraphicsView):
         
         # Clear cached data for performance optimization
         self._cached_instance_ids = None
-        
-        # Force garbage collection to free memory
-        import gc
-        gc.collect()
-        
+
         if not annotations:
             return
         
@@ -4406,8 +4401,7 @@ class ImageCanvas(QGraphicsView):
                 self.annotation_metadata[mask_id] = metadata
                 
                 # Add to the appropriate mask array
-                binary_mask = mask > 0 if mask.dtype != bool else mask
-                mask_array[binary_mask] = mask_id
+                write_mask_into(mask_array, mask, mask_id)
             else:
                 # Bbox-only annotation - store metadata for later drawing
                 metadata = ann.copy()
