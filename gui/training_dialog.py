@@ -17,10 +17,12 @@ from collections import namedtuple
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QProgressBar, QTextEdit, QGroupBox,
                              QFormLayout, QSpinBox, QComboBox, QCheckBox, QSlider, QMessageBox,
-                             QFileDialog, QSplitter, QTableWidget, QTableWidgetItem, QHeaderView)
+                             QFileDialog, QSplitter, QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit)
 
 STANDARD_WEIGHTS_LABEL = 'Standard pretrained weights (yolov8s-seg)'
-from PyQt6.QtCore import Qt, pyqtSlot
+# App setting: the depth folder last chosen for a depth-channel model (docs/depth_channel.md).
+DEPTH_FOLDER_SETTING = 'training/depth_root'
+from PyQt6.QtCore import Qt, QSettings, pyqtSlot
 from PyQt6.QtGui import QFont
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
@@ -760,6 +762,25 @@ class TrainingConfigDialog(QDialog):
             start_row.addWidget(choose)
             params_layout.addRow("Start From:", start_row)
 
+            self.depth_check = QCheckBox('Add depth')
+            self.depth_check.setToolTip(
+                'Give the model each frame\'s depth map as a fourth input channel, next to colour. '
+                'Starting from a colour-only model, the depth input begins at zero weight, so the model '
+                'starts as that model and learns what depth is worth. See docs/depth_channel.md.')
+            self.depth_folder_edit = QLineEdit(str(QSettings().value(DEPTH_FOLDER_SETTING, '') or ''))
+            self.depth_folder_edit.setPlaceholderText('Depth folder (holds run_info.json and one folder per video)')
+            choose_depth = QPushButton('Choose Folder...')
+            choose_depth.clicked.connect(self.choose_depth_folder)
+            depth_row = QHBoxLayout()
+            depth_row.addWidget(self.depth_check)
+            depth_row.addWidget(self.depth_folder_edit, 1)
+            depth_row.addWidget(choose_depth)
+            params_layout.addRow("Depth Channel:", depth_row)
+            self.depth_check.toggled.connect(self.depth_folder_edit.setEnabled)
+            self.depth_check.toggled.connect(choose_depth.setEnabled)
+            self.depth_folder_edit.setEnabled(False)
+            choose_depth.setEnabled(False)
+
         # Learning rate
         self.lr_combo = QComboBox()
         self.lr_combo.addItems(['0.0001', '0.0005', '0.001', '0.005', '0.01'])
@@ -1216,7 +1237,27 @@ class TrainingConfigDialog(QDialog):
             self.start_combo.setItemData(index, path, Qt.ItemDataRole.ToolTipRole)
         self.start_combo.setCurrentIndex(index)
 
+    def choose_depth_folder(self):
+        current = self.depth_folder_edit.text().strip()
+        path = QFileDialog.getExistingDirectory(self, 'Choose the Depth Folder', current or str(Path.home()))
+        if path:
+            self.depth_folder_edit.setText(path)
+
+    def depth_root(self):
+        """The chosen depth folder, or None when the depth channel is off."""
+        if not (self.start_from and self.depth_check.isChecked()):
+            return None
+        return self.depth_folder_edit.text().strip() or None
+
     def accept(self):
+        if self.start_from and self.depth_check.isChecked():
+            from training.depth_channel import check_depth_folder
+            try:
+                folder = check_depth_folder(self.depth_root())
+            except (ValueError, FileNotFoundError) as error:
+                QMessageBox.warning(self, 'Depth Folder', str(error))
+                return
+            QSettings().setValue(DEPTH_FOLDER_SETTING, str(folder))
         if (hasattr(self, 'model_type_combo')
                 and self.model_type_combo.currentText() == BROOD_MODEL_LABEL
                 and not self.brood_review_check.isChecked()):
@@ -1241,6 +1282,7 @@ class TrainingConfigDialog(QDialog):
         }
         if self.start_from:
             config['start_weights'] = self.start_combo.currentData()  # None: standard weights
+            config['depth_root'] = self.depth_root()  # None: colour only
         if self.keeps_models:
             config['stop_on'] = self.stop_on_combo.currentData()
             config['snapshots'] = self.snapshots_spin.value()

@@ -192,9 +192,12 @@ def test_higher_resolution_reaches_actual_current_frame_predict(app, monkeypatch
     assert toolbar.prediction_size_kwargs() == {}
     toolbar.input_size_combo.setCurrentIndex(toolbar.input_size_combo.findData(3072))
     window = SimpleNamespace(yolo_toolbar=toolbar, frames=[Path('/tmp/review.jpg')],
-                             current_frame_idx=0, status_label=Mock(), canvas=Mock())
+                             current_frame_idx=0, status_label=Mock(), canvas=Mock(),
+                             # The real check: a colour model is given the frame's file, as before.
+                             _depth_model_input=lambda model, path: MainWindow._depth_model_input(None, model, path))
     monkeypatch.setattr(QMessageBox, 'information', Mock())
     MainWindow.run_yolo_inference(window)
+    assert model.predict.call_args.kwargs['source'] == '/tmp/review.jpg'
     assert model.predict.call_args.kwargs['imgsz'] == 3072
     assert model.predict.call_args.kwargs['retina_masks'] is True
     dialog = TrainingConfigDialog()

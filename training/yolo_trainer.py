@@ -92,6 +92,13 @@ class YOLOTrainingWorker(QThread):
             raise ValueError(
                 f'{path.name} predicts {", ".join(map(str, names.values()))}, but this training is for '
                 f'{", ".join(expected.values())}. Choose a model trained for the same annotation type.')
+        from training.depth_channel import input_channels
+        channels = input_channels(model)
+        if channels == 4 and not self.config.get('depth_root'):
+            raise ValueError(f'{path.name} takes a depth channel. Tick Depth channel and choose the depth folder, '
+                             'or start from a colour-only model.')
+        if channels not in (3, 4):
+            raise ValueError(f'{path.name} takes {channels} input channels; whole-frame training uses 3 or 4.')
         run = path.parent.parent.name if path.parent.name == 'weights' else path.parent.name
         epoch = checkpoint.get('epoch')
         return StartWeights(path, run, (checkpoint.get('train_args') or {}).get('imgsz'),
@@ -211,7 +218,10 @@ class YOLOTrainingWorker(QThread):
         if self.box_only_frames:
             from training.box_only_frames import BOX_ONLY_SPLIT
             yaml_content[BOX_ONLY_SPLIT] = f'images/{BOX_ONLY_SPLIT}'
-        
+        depth_root = self.config.get('depth_root')
+        if depth_root:
+            yaml_content.update(self._depth_settings(depth_root, yolo_dir))
+
         with open(dataset_yaml, 'w') as f:
             yaml.dump(yaml_content, f, default_flow_style=False)
         
@@ -222,6 +232,33 @@ class YOLOTrainingWorker(QThread):
         self.stage_update.emit(prepared)
 
         return yolo_dir, dataset_yaml
+
+    def _depth_settings(self, depth_root, yolo_dir):
+        """dataset.yaml entries for a depth channel, after checking how many exported frames have depth."""
+        from training.depth_channel import (DEPTH_FORMAT, DEPTH_START_ZERO, DEPTH_STARTS, check_depth_folder,
+                                            depth_file, unusable_videos)
+        from training.raster_masks import frame_of
+        start = self.config.get('depth_start') or DEPTH_START_ZERO
+        if start not in DEPTH_STARTS:
+            raise ValueError(f'Unknown depth start {start!r}; expected one of {", ".join(DEPTH_STARTS)}.')
+        folder = check_depth_folder(depth_root)
+        unusable = unusable_videos(folder)
+        total = with_depth = 0
+        for sidecar in (yolo_dir / 'labels').glob('*/*.json'):
+            with sidecar.open() as stream:
+                video, frame = frame_of(sidecar, json.load(stream))
+            total += 1
+            if video not in unusable and frame and depth_file(folder, video, frame).is_file():
+                with_depth += 1
+        if not with_depth:
+            raise FileNotFoundError(
+                f'None of the {total} training and validation frames has depth in {folder}. '
+                'Choose the depth folder made for this project.')
+        note = (f"Depth channel from {folder}: depth for {with_depth} of {total} frames; "
+                f"{total - with_depth} get a flat depth channel.")
+        self.stage_update.emit(note)
+        print(note)
+        return {'channels': 4, 'depth_root': str(folder), 'depth_format': DEPTH_FORMAT, 'depth_start': start}
         
     def _coco_to_yolo(self, coco_json_path, output_dir, split='train', model_type='bee'):
         """Convert COCO masks to lossless labels for the raster YOLO trainer.
@@ -365,7 +402,8 @@ class YOLOTrainingWorker(QThread):
                 if unclear is not None and unclear.any():
                     _grey_out(dst_img_path, unclear)
                     unclear_frames.setdefault(split, []).append(img_info['file_name'])
-                write_mask_labels(label_file, (img_height, img_width), instances, video=video_name)
+                write_mask_labels(label_file, (img_height, img_width), instances, video=video_name,
+                                  frame=original_name)
                 converted_count += 1
                 continue
             # A validation frame whose objects have boxes only is kept apart, for counting the objects each
@@ -481,6 +519,19 @@ class YOLOTrainingWorker(QThread):
         trainer, note = configured_trainer(RasterSegmentationTrainer, self.config,
                                            training_params['epochs'], training_params['patience'])
         self.stage_update.emit(note)
+        if self.config.get('depth_root'):
+            from training.depth_channel import DEPTH_START_ZERO, input_channels
+            start_channels = input_channels(model)
+            if start_channels != 3:
+                how = "Continuing a model that already takes depth."
+            elif (self.config.get('depth_start') or DEPTH_START_ZERO) == DEPTH_START_ZERO:
+                how = "The depth input starts at zero weight, so the model begins as the one it starts from."
+            else:
+                how = ("The depth input starts as the mean of the colour filters, so the model responds to depth "
+                       "from the first step.")
+            note = "Input: colour + depth (4 channels). " + how
+            self.stage_update.emit(note)
+            print(note)
         if start:
             # The default warm-up starts the bias learning rate at 0.1, a jolt that suits fresh
             # weights but undoes some of what a trained model learned. Keep it at the run's rate.

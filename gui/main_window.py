@@ -11190,6 +11190,52 @@ class MainWindow(QMainWindow):
                 if hasattr(self, 'workflow'):
                     self.workflow.remember_position()
     
+    def _depth_folder_for(self, model):
+        """The depth folder for a depth model: the one last chosen for training, else the one it was trained with."""
+        from training.depth_channel import check_depth_folder
+        from .training_dialog import DEPTH_FOLDER_SETTING
+        checkpoint = getattr(model, 'ckpt', None) or {}
+        trained_with = (checkpoint.get('bumblebox_depth') or {}).get('folder')
+        for candidate in (QSettings().value(DEPTH_FOLDER_SETTING, ''), trained_with):
+            try:
+                return check_depth_folder(candidate)
+            except (ValueError, FileNotFoundError):
+                continue
+        return None
+
+    def _depth_model_input(self, model, frame_path):
+        """For a model that takes a depth channel: (the frame as an R, G, B, depth array, a note when the frame
+        had no usable depth). (None, None) for a colour model, which is given the frame's file as before."""
+        from training.depth_channel import input_channels, load_depth8, rgbd
+        if input_channels(model) != 4:
+            return None, None
+        bgr = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise FileNotFoundError(f'Cannot read {frame_path}')
+        folder = self._depth_folder_for(model)
+        depth = None
+        if folder is not None:
+            depth = load_depth8(folder, frame_path.parent.name, frame_path.stem, (bgr.shape[1], bgr.shape[0]))
+        if folder is None:
+            note = ('no depth folder found (choose one under Depth Channel when training); '
+                    'predicted with a flat depth channel')
+        elif depth is None:
+            note = f'no usable depth for this frame in {folder}; predicted with a flat depth channel'
+        else:
+            note = None
+        return rgbd(bgr, depth), note
+
+    def _refuse_depth_model(self, action):
+        """True, after telling the user, when the loaded model takes a depth channel that action cannot give it."""
+        from training.depth_channel import input_channels
+        if input_channels(self.yolo_toolbar.get_model()) != 4:
+            return False
+        QMessageBox.information(
+            self, "Depth Model",
+            f"This model takes a depth channel (colour + depth). {action} does not support depth models yet; "
+            "Run on Current Frame does.")
+        return True
+
     def run_yolo_inference(self):
         """Run YOLO inference on the current frame"""
         if not self.yolo_toolbar.is_model_loaded():
@@ -11214,10 +11260,13 @@ class MainWindow(QMainWindow):
             model = self.yolo_toolbar.get_model()
             self.status_label.setText("Running YOLO inference...")
             QApplication.processEvents()  # Update UI
-            
+
+            # A depth model gets the frame as an R, G, B, depth array; a colour model its file.
+            source, depth_note = self._depth_model_input(model, Path(frame_path))
+
             # Run prediction with verbose=False to reduce output
             results = model.predict(
-                source=str(frame_path),
+                source=str(frame_path) if source is None else source,
                 conf=0.5,  # Confidence threshold
                 iou=0.5,   # NMS IoU threshold
                 retina_masks=True,  # Return masks at original image size
@@ -11349,8 +11398,9 @@ class MainWindow(QMainWindow):
                 f"YOLO detected {num_detected} instance(s) in the current frame{tracking_msg}.\n\n"
                 f"The detections have been added as new instances.\n"
                 f"You can now edit, delete, or propagate them as needed."
+                + (f"\n\nDepth: {depth_note}" if depth_note else "")
             )
-            
+
         except ImportError as e:
             QMessageBox.critical(
                 self, "Import Error",
@@ -12436,7 +12486,9 @@ class MainWindow(QMainWindow):
                 "Please load a YOLO checkpoint first."
             )
             return
-        
+        if self._refuse_depth_model("Propagate Through Video"):
+            return
+
         # Check if we have frames
         if not self.frames:
             QMessageBox.warning(
@@ -12693,7 +12745,9 @@ class MainWindow(QMainWindow):
                 "Please load a YOLO checkpoint first."
             )
             return
-        
+        if self._refuse_depth_model("Process Entire Video"):
+            return
+
         # Check if we have frames
         if not self.frames:
             QMessageBox.warning(

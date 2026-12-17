@@ -22,6 +22,7 @@ from ultralytics.models.yolo.segment import SegmentationTrainer, SegmentationVal
 from ultralytics.utils import GIT, LOGGER
 from ultralytics.utils.torch_utils import unwrap_model
 
+from training.depth_channel import DEPTH_START_ZERO, depth_record, first_conv, start_new_inputs
 from training.epoch_metrics import PQ_KEY
 from training.saved_models import (
     BEST_PQ_NAME, DEFAULT_SNAPSHOTS, MAX_SNAPSHOTS, STOP_ON_BOTH, STOP_ON_LABELS, SavedModels, ScoreStopping,
@@ -209,11 +210,31 @@ class PrecisionSegmentationTrainer(SegmentationTrainer):
                                               args=copy(validator.args), _callbacks=self.callbacks)
 
     def get_model(self, cfg=None, weights=None, verbose=True):
+        start_channels = None
         if isinstance(weights, torch.nn.Module):
             require_finite(weights.state_dict(), 'initial model')
+            # Read from the weights: building the new model rewrites the shared yaml's channel count.
+            try:
+                start_channels = first_conv(weights).shape[1]
+            except ValueError:
+                start_channels = None
         model = super().get_model(cfg=cfg, weights=weights, verbose=verbose)
+        if start_channels is not None and first_conv(model).shape[1] > start_channels:
+            # Ultralytics leaves the added inputs (depth) random. At zero (the default) the model starts as the
+            # one it loaded; dataset.yaml's depth_start can start them from the colour filters instead.
+            how = (getattr(self, 'data', None) or {}).get('depth_start', DEPTH_START_ZERO)
+            started = start_new_inputs(model, start_channels, how)
+            LOGGER.info(f'Started {started} added input channel(s) '
+                        + ('at zero weight' if how == DEPTH_START_ZERO else 'from the mean of the colour filters'))
         require_finite(model.state_dict(), 'initial model')
         return model
+
+    def depth_input_record(self):
+        """The depth input's record for checkpoints, or None for a colour-only model."""
+        data = getattr(self, 'data', None) or {}
+        if int(data.get('channels', 3)) != 4:
+            return None
+        return depth_record(data.get('depth_root'))
 
     def check_resume(self, overrides):
         super().check_resume(overrides)
@@ -270,6 +291,9 @@ class PrecisionSegmentationTrainer(SegmentationTrainer):
             'bumblebox_checkpoint_format': CHECKPOINT_FORMAT,
             'best_pq': self.best_pq,
         }
+        depth = self.depth_input_record()
+        if depth is not None:
+            checkpoint['bumblebox_depth'] = depth
         check_checkpoint(checkpoint, resume=True)
         buffer = io.BytesIO()
         torch.save(checkpoint, buffer)

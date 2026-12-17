@@ -18,10 +18,11 @@ from ultralytics.data.augment import RandomHSV
 from ultralytics.data.base import BaseDataset
 from ultralytics.data.dataset import YOLODataset
 from ultralytics.models.yolo.detect import DetectionValidator
-from ultralytics.utils import nms, ops
+from ultralytics.utils import LOGGER, nms, ops
 from ultralytics.utils.torch_utils import unwrap_model
 
 from core.coco_masks import encode_mask, segmentation_rle
+from training.depth_channel import FLAT_DEPTH, check_depth_folder, depth_file, load_depth8, unusable_videos, with_depth
 from training.epoch_metrics import APP_CONFIDENCE
 from training.full_resolution_masks import FrameMasks, mask_iou_at_frame_size, scoring_device
 from training.panoptic_quality import APP_NMS_IOU, PanopticTally, group_of
@@ -44,11 +45,14 @@ def mask_record(mask, class_id=0):
     }
 
 
-def write_mask_labels(path, shape, instances, video=None):
-    """video: the frame's video name, kept so validation can score each colony (training/panoptic_quality.py)."""
+def write_mask_labels(path, shape, instances, video=None, frame=None):
+    """video: the frame's video name, kept so validation can score each colony (training/panoptic_quality.py).
+    frame: the frame file's name without extension (frame_NNNNNN), kept so its depth map can be found."""
     record = {'format': MASK_FORMAT, 'shape': list(shape), 'instances': instances}
     if video:
         record['video'] = str(video)
+    if frame:
+        record['frame'] = str(frame)
     with Path(path).open('w') as stream:
         json.dump(record, stream)
 
@@ -89,8 +93,35 @@ def label_sidecar(image_path):
     return image.parent.parent.parent / 'labels' / image.parent.name / f'{image.stem}.json'
 
 
+def frame_of(image_path, record):
+    """(video, frame name) of an exported frame: from its label file, else from its name <video>_frame_NNNNNN."""
+    stem = Path(image_path).stem
+    video, frame = record.get('video'), record.get('frame')
+    if frame is None and '_frame_' in stem:
+        head, number = stem.rsplit('_frame_', 1)
+        video, frame = video or head, f'frame_{number}'
+    return video, frame
+
+
 class RasterMaskDataset(BaseDataset):
+    """channels=4 adds each frame's depth map as a fourth channel (training/depth_channel.py), read from
+    depth_root; with 3 channels it is the plain colour dataset."""
     collate_fn = staticmethod(YOLODataset.collate_fn)
+
+    def __init__(self, *args, depth_root=None, **kwargs):
+        # Set before BaseDataset.__init__, which reads the labels.
+        self.depth_root = Path(depth_root) if depth_root else None
+        self.depth_unusable = unusable_videos(depth_root) if depth_root else frozenset()
+        super().__init__(*args, **kwargs)
+        if self.channels == 4:
+            flat = sum(1 for label in self.labels if not self._has_depth(label))
+            self.flat_depth_frames = flat
+            LOGGER.info(f'{self.prefix}depth for {len(self.labels) - flat} of {len(self.labels)} frames; '
+                        f'{flat} get a flat depth channel ({FLAT_DEPTH})')
+
+    def _has_depth(self, label):
+        return (label['video'] not in self.depth_unusable and label['frame'] is not None
+                and depth_file(self.depth_root, label['video'], label['frame']).is_file())
 
     def get_labels(self):
         labels = []
@@ -101,14 +132,27 @@ class RasterMaskDataset(BaseDataset):
             if record.get('format') != MASK_FORMAT:
                 raise ValueError(f'Unsupported raster label format: {sidecar}')
             instances = record['instances']
+            video, frame = frame_of(image_path, record)
             labels.append(dict(
                 im_file=image_path, shape=tuple(record['shape']),
                 cls=np.array([r['cls'] for r in instances], dtype=np.float32).reshape(-1, 1),
                 bboxes=np.array([r['bbox'] for r in instances], dtype=np.float32).reshape(-1, 4),
                 segments=[], normalized=True, bbox_format='xywh',
-                mask_sidecar=str(sidecar),
+                mask_sidecar=str(sidecar), video=video, frame=frame,
             ))
         return labels
+
+    def load_image(self, i, rect_mode=True):
+        """The colour image as Ultralytics loads and resizes it, plus depth at the same size with 4 channels."""
+        image, original, resized = super().load_image(i, rect_mode)
+        if self.channels != 4:
+            return image, original, resized
+        label = self.labels[i]
+        depth = None
+        if label['frame'] is not None:
+            depth = load_depth8(self.depth_root, label['video'], label['frame'], (image.shape[1], image.shape[0]),
+                                self.depth_unusable)
+        return with_depth(image, depth), original, resized
 
     def build_transforms(self, hyp=None):
         if hyp.overlap_mask:
@@ -187,7 +231,9 @@ class RasterMaskDataset(BaseDataset):
         bottom, right = int(target_h) - h - top, int(target_w) - w - left
         if min(top, left, bottom, right) < 0:
             raise ValueError('Raster letterbox target is smaller than the resized image')
-        image = cv2.copyMakeBorder(image, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+        # The same grey in every channel, depth included (a 3-value fill leaves a fourth channel at 0).
+        image = cv2.copyMakeBorder(image, top, bottom, left, right, cv2.BORDER_CONSTANT,
+                                   value=(114,) * image.shape[2])
         layers = [cv2.copyMakeBorder(m, top, bottom, left, right, cv2.BORDER_CONSTANT, value=0) for m in layers]
         if self.geometry is not None:
             # Albumentations 1.4.24's Affine.apply_to_masks delegates to the
@@ -201,7 +247,12 @@ class RasterMaskDataset(BaseDataset):
                 if moved.ndim == 2:
                     moved = moved[..., None]
                 layers = list(np.moveaxis(moved, -1, 0))
-            image = self.hsv({'img': image})['img']
+            if image.shape[2] == 3:
+                image = self.hsv({'img': image})['img']
+            else:
+                # Colour augmentation on the colour channels only; Ultralytics skips non-3-channel images.
+                colour = self.hsv({'img': np.ascontiguousarray(image[..., :3])})['img']
+                image = np.concatenate([colour, image[..., 3:]], axis=2)
             if self.blur is not None:
                 image = self.blur(image=image)['image']
 
@@ -228,8 +279,10 @@ class RasterMaskDataset(BaseDataset):
         sem_mask = np.zeros((mh, mw), dtype=np.int64)
         for class_id, mask in zip(kept_classes, mask_array):
             sem_mask[mask > 0] = class_id
+        # BGR to RGB. Depth stays last: the model sees R, G, B, depth, as prediction feeds it.
+        image = image[..., ::-1] if image.shape[2] == 3 else image[..., [2, 1, 0, *range(3, image.shape[2])]]
         return dict(
-            img=torch.from_numpy(np.ascontiguousarray(image[..., ::-1].transpose(2, 0, 1))),
+            img=torch.from_numpy(np.ascontiguousarray(image.transpose(2, 0, 1))),
             cls=torch.tensor(kept_classes, dtype=torch.float32).reshape(-1, 1),
             bboxes=torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4),
             masks=torch.from_numpy(mask_array), sem_masks=torch.from_numpy(sem_mask),
@@ -249,11 +302,20 @@ def build_raster_dataset(args, img_path, batch, data, mode, stride=32, dataset=N
     dataset = dataset or RasterMaskDataset
     if data.get('mask_format') != MASK_FORMAT:
         raise ValueError('Re-export training data with BumbleBox before using the raster trainer')
+    channels = int(data.get('channels', 3))
+    if channels not in (3, 4):
+        raise ValueError(f'Raster training takes 3 (colour) or 4 (colour + depth) channels, not {channels}')
+    depth_root = data.get('depth_root')
+    if channels == 4:
+        depth_root = check_depth_folder(depth_root)
+    elif depth_root:
+        raise ValueError('dataset.yaml names a depth folder but has channels: 3. Re-export the training data.')
     return dataset(
         img_path=img_path, imgsz=args.imgsz, batch_size=batch,
         augment=mode == 'train', hyp=args, rect=mode == 'val', cache=False,
         single_cls=args.single_cls, stride=stride, pad=0.0 if mode == 'train' else 0.5,
         prefix=f'{mode}: ', fraction=args.fraction if mode == 'train' else 1.0,
+        channels=channels, depth_root=depth_root if channels == 4 else None,
     )
 
 

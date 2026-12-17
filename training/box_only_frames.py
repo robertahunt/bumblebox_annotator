@@ -25,9 +25,10 @@ from ultralytics.utils.metrics import box_iou
 from ultralytics.utils.patches import imread
 from ultralytics.utils.torch_utils import unwrap_model
 
+from training.depth_channel import load_depth8, with_depth
 from training.epoch_metrics import APP_CONFIDENCE, BOX_ONLY_FALSE_KEY, BOX_ONLY_FOUND_KEY, BOX_ONLY_MISSED_KEY
 from training.panoptic_quality import APP_NMS_IOU
-from training.raster_masks import RasterMaskDataset, build_raster_dataset, label_sidecar
+from training.raster_masks import RasterMaskDataset, build_raster_dataset, frame_of, label_sidecar
 
 BOX_FORMAT = 'bumblebox-boxes-v1'
 BOX_ONLY_SPLIT = 'val_boxes'  # folder under images/ and labels/, and the dataset.yaml key
@@ -47,8 +48,7 @@ def box_instance(bbox, class_id, width, height):
 
 
 def write_box_labels(path, shape, instances, video=None, frame=None):
-    """Label file of a box-only frame. shape: (height, width); video: the frame's video name; frame: the frame
-    file's name without extension (frame_NNNNNN)."""
+    """Label file of a box-only frame. shape: (height, width); video and frame as write_mask_labels keeps them."""
     record = {'format': BOX_FORMAT, 'shape': list(shape), 'instances': instances}
     if video:
         record['video'] = str(video)
@@ -95,7 +95,7 @@ def count_objects(boxes, confidences, classes, true_boxes, true_classes, thresho
 
 
 class BoxOnlyDataset(RasterMaskDataset):
-    """The box-only frames, read with the raster trainer's labels and resized and padded as Run on Current Frame does."""
+    """The box-only frames, loaded as validation loads frames (same resizing and letterbox, depth included)."""
 
     def get_labels(self):
         labels = []
@@ -106,11 +106,13 @@ class BoxOnlyDataset(RasterMaskDataset):
             if record.get('format') != BOX_FORMAT:
                 raise ValueError(f'Not a box-only label file: {sidecar}')
             instances = record['instances']
+            video, frame = frame_of(image_path, record)
             labels.append(dict(
                 im_file=image_path, shape=tuple(record['shape']),
                 cls=np.array([r['cls'] for r in instances], dtype=np.float32).reshape(-1, 1),
                 bboxes=np.array([r['bbox'] for r in instances], dtype=np.float32).reshape(-1, 4),
                 segments=[], normalized=True, bbox_format='xywh', mask_sidecar=str(sidecar),
+                video=video, frame=frame,
             ))
         return labels
 
@@ -120,7 +122,7 @@ class BoxOnlyDataset(RasterMaskDataset):
     def load_image(self, i, rect_mode=True):
         """The frame resized as Run on Current Frame's prediction resizes it (Ultralytics' LetterBox): long side to
         imgsz, the other side rounded. Validation rounds it up instead, which for a 4056 x 3040 frame at 1920 gives
-        1440 rows rather than 1439 and changes a few detections."""
+        1440 rows rather than 1439 and changes a few detections. Depth, when the run has it, as RasterMaskDataset."""
         image = imread(self.im_files[i], flags=self.cv2_flag)
         if image is None:
             raise FileNotFoundError(f'Image not found: {self.im_files[i]}')
@@ -131,6 +133,12 @@ class BoxOnlyDataset(RasterMaskDataset):
             image = cv2.resize(image, size, interpolation=cv2.INTER_LINEAR)
         if image.ndim == 2:
             image = image[..., None]
+        if self.channels == 4:
+            label = self.labels[i]
+            depth = None
+            if label['frame'] is not None:
+                depth = load_depth8(self.depth_root, label['video'], label['frame'], size, self.depth_unusable)
+            image = with_depth(image, depth)
         return image, (h0, w0), image.shape[:2]
 
     def _letterbox(self, label):
@@ -152,7 +160,8 @@ class BoxOnlyDataset(RasterMaskDataset):
         boxes[:, 2] *= w / width
         boxes[:, 3] *= h / height
         classes = np.zeros((len(boxes), 1), np.float32) if self.single_cls else label['cls']
-        image = image[..., ::-1]  # BGR to RGB, as prediction feeds it
+        # BGR to RGB; depth stays last, as RasterMaskDataset feeds it.
+        image = image[..., ::-1] if image.shape[2] == 3 else image[..., [2, 1, 0, *range(3, image.shape[2])]]
         return dict(
             img=torch.from_numpy(np.ascontiguousarray(image.transpose(2, 0, 1))),
             cls=torch.as_tensor(classes, dtype=torch.float32).reshape(-1, 1),

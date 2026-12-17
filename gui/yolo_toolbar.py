@@ -129,8 +129,9 @@ class YOLOToolbar(QWidget):
             from ultralytics import YOLO
             
             # Load the model
-            model = place_model(YOLO(file_path))
-            
+            # A depth model is allowed here: Run on Current Frame adds depth; the other actions refuse it.
+            model = place_model(YOLO(file_path), allow_depth=True)
+
             # Verify it's a segmentation model
             if not hasattr(model, 'predictor') or 'segment' not in str(model.task):
                 raise ValueError("Model is not a segmentation model. Please load a YOLO segmentation model (trained with -seg variant).")
