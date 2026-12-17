@@ -136,7 +136,7 @@ Whole-frame mask training starts from the standard pretrained weights (`yolov8s-
 
 While a whole-frame mask or box model trains, the training window charts every value Ultralytics records for each epoch. These are the box, mask, class (confidence) and box-edge losses, for training and for validation, and the validation mAP50, mAP50-95, precision and recall of boxes and masks. It also charts **recall at conf 0.5**: the share of annotated objects found by detections at confidence 0.5 or higher, the cut-off **Run on Current Frame** uses. On the 25 Nov validation frames this was 0.93 for `bee_segmentation_june23` and 0.76 for the November model, close to the 0.93 and 0.78 the app finds. Whole-frame and instance-focused mask training also chart **panoptic quality** (PQ, SQ and RQ) and the objects found, false and missed at the app's settings (confidence 0.5, NMS IoU 0.5, masks at full size, each prediction matched to at most one annotated object at IoU above 0.5), averaged over 2021 colonies; see [panoptic quality and the models a run keeps](docs/setup.md#panoptic-quality-and-the-models-a-run-keeps-december-2026). Whole-frame mask training also counts the objects found, false and missed on validation frames that have boxes only, which mask scores cannot use. A table beside the training log lists each value for the latest epoch, the best so far with its epoch, and the values of the two saved models: `best.pt`, the epoch with the highest Ultralytics fitness (box plus mask mAP50-95), marked on the charts with a dotted line, and `best_pq.pt`, the epoch with the highest PQ, marked with a dash-dot line. The log prints the same values every epoch, says which epoch each best came from, and counts the epochs without improvement against the early-stopping patience. **Early Stopping** in the training dialog chooses what it waits for: by default until neither mAP fitness nor PQ has improved for **Patience** epochs, so neither best is cut short. **Snapshots** (default 5, at most 10) keeps weights-only checkpoints named by epoch, at 20, 40, 60 and 80% of the epochs and the last epoch trained; each is about 48 MB for yolov8s-seg, a third of a full checkpoint (about 146 MB), and loads like any model. The dialog estimates the space a run will take (about 680 MB with the defaults), and the training window shows what the run's checkpoints take as they are saved. `weights/saved_models.json` records the epoch and scores of every kept file; at the end, the training log and `model_comparison.csv` in the run folder list them side by side, with PQ for each colony. When `best_pq.pt` comes from a different epoch than `best.pt`, the question after training offers **Load best.pt** (the default) or **Load best_pq.pt**. A validation class loss well above the training class loss means the model is less sure of new frames than of the frames it trains on. At their saved epochs it was 1.1 times the training value for the June model, and 2.4 to 4.6 times for the three batch-size-1 runs described in [what the second and third runs on a Mac showed](docs/setup.md#what-the-second-and-third-runs-showed).
 
-See [ArUco tag size measurement](docs/aruco_tag_measurement.md) to measure minimum and maximum tag sizes before batch optimization.
+See [ArUco tag size measurement](docs/aruco_tag_measurement.md) to measure minimum and maximum tag sizes before batch optimization, or to have each tuning run measure the largest tag itself. The same page covers which frames tuning uses and tuning once per folder (for example once per colony-day) instead of once per video. Tuning takes about the same time whatever the video's length (45–90 s on a 32-thread Linux computer), so for short recordings it is a large share: for the 2021 ones of 75 frames it added 30–75% to each video's time.
 
 Batch ArUco **Detection workers** runs the parameter bank concurrently within each
 frame (default ceiling: 8). In `batch_video_inference_cli.py`, use
@@ -148,6 +148,36 @@ RAM. All parameter sets and their merge order are preserved; changing this optio
 does not invalidate completed results for resume. Stop finishes the current
 frame, then cleans up the workers. OpenCV's global threading and training settings
 are not changed; interactive annotation detection remains serial.
+
+Batch inference looks for tags only around each detected bee, since only a tag
+centred in a bee's box can be assigned to it. Each parameter set searches the box
+plus a margin, keeps the tags centred in the box, and refines their corners on the
+full frame. Only the "daily" optimization profile caps tag size. With another
+profile, or without optimization, tags can be any size, and the whole frame is
+searched as before. `--aruco-full-frame` searches the whole frame anyway.
+
+**Crop margin around bees** in the batch dialog (`--aruco-crop-margin`) sets that
+margin. **Tag size**, the default, leaves room for the largest allowed tag centred
+anywhere in the box. Pixels near the crop's edge are then thresholded with OpenCV's
+repeated edge pixels, and candidates just outside the crop are not seen. On 684
+frames of the spring 2021 recordings (22 colonies, each with its own bank), it read
+10,603 of the 10,607 tags the exact margin read, all with the same IDs, and added
+none; tag search took 0.92 s a frame instead of 2.48 s. It lost 4 faint tags. In one
+of those, a false tag appeared in the same bee's box, so the bee was left without a
+read. Corners moved on 2 tags: one by 0.26 px, and two corners of the other by 1.8
+and 3.2 px (its centre by 0.87 px). On 60 Raspberry Pi frames all 164 reads were
+identical (0.07 s a frame instead of 0.12 s).
+
+**Exact** also leaves room for the candidates a tag can be grouped with and half the
+widest threshold window (75 px for a 151 px window), which gives the same tags and
+corners as searching the whole frame: on 112 frames of a Raspberry Pi recording
+there were no differences, and on 264 frames of 2021 recordings the 3,788 reads
+matched exactly. OpenCV's decoding of a borderline candidate can depend on where a
+crop starts, though, so very rarely a read differs slightly (one corner by 0.2 px in
+a later check). On crowded frames exact crops add up to more than the frame, so the
+search falls back to the whole frame. Exact and whole-frame runs resume each other
+and runs from before these options; a run started with the tag margin resumes only
+with the tag margin.
 
 See [batch hive masks and exports](docs/hive_exports.md) for the difference between video overlays, per-video summaries, and temporal hive priors.
 

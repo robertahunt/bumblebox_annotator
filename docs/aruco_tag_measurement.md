@@ -39,6 +39,52 @@ changes. OpenCV candidate filtering and the optimizer's decoded-marker size
 check now use the same longest-dimension normalization as the measurement tool.
 Tag allowlists and exclusions remain separate settings.
 
+## Measuring the largest tag automatically
+
+**Measure tag size from the tuning frames** (CLI `--aruco-auto-tag-size`) sets
+the maximum perimeter for each tuning run instead of using **Sweep max
+perimeter**. Before the sweep, tags are found on the tuning frames with no
+upper size limit, using the sweep's smallest, middle and largest threshold
+window. The largest tag sets the maximum, with the same 10% margin as above.
+Sizes more than 1.5 times the median are ignored as likely misreads. If
+fewer than 10 tags are found, **Sweep max perimeter** is used. The minimum
+perimeter is not changed. Applying measured bounds from the dialog turns the
+automatic size off.
+
+Tag size differs between setups. In the 2021 recordings, colony 12's tags
+measure about 56 px a side and reach 68 px on 4056 px frames, while colony
+30's are about 47 px. The default maximum (0.052808, 53.5 px for an unrotated
+tag) missed about a third of colony 12's tags.
+
+The tuning run's `optimization_summary.json` records the sizes found
+(`tag_size`): tags measured, median and largest side in pixels, and the
+maximum used.
+
+## Tuning frames and tuning once per folder
+
+Tuning reads twice as many frames as **Sample frames/video**, spread through
+the video, and leaves out those whose mean brightness is more than 3% from the
+video's median, such as while the camera's exposure settles at the start of a
+recording (2021 recordings take up to about 23 frames). The rest are thinned
+evenly. Videos that don't report their frame count, such as raw MJPEG, are
+counted first, so sampling still spreads through the whole video.
+
+**Tune once for: Each folder** (CLI `--aruco-tune-per folder`) tunes one bank
+per folder of videos in the batch and uses it for every video in that folder.
+Its tuning frames are spread across the folder's videos, taken in name order
+(recording order for time-stamped names): with 12 sample frames, one frame each
+from 12 videos spread through the folder. With one folder per colony-day, as
+in the 2021 recordings, this tunes once per colony-day. Videos with different
+tag allow or exclude lists are tuned separately. The summary is written to
+`aruco_optimization/folder_<name>_<hash>/`.
+
+A batch configuration can also carry a bank tuned beforehand, as
+`aruco_params_bank` (a list of parameter sets, such as an
+`optimization_summary.json`'s `parameter_bank`). Then no tuning runs and every
+video uses that bank. The spring 2021 tracking run uses this with one bank per
+colony, tuned once on frames spread across the colony's clips. Resume treats a
+different bank as a different configuration.
+
 The viewer retains only the current decoded frame. For MJPEG streams without
 a usable frame count, next-frame navigation reads sequentially; earlier frames
 are reread from the beginning. The frame-number control can revisit frames

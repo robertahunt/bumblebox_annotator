@@ -55,6 +55,12 @@ def load_saved_defaults():
         except (TypeError, ValueError):
             return default
 
+    def bool_value(key, default):
+        value = settings.value(key, default)
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes"}
+        return bool(value)
+
     def list_value(key, default, cast):
         raw = settings.value(key, "", type=str)
         raw = str(raw).strip().strip('"') if raw is not None else ""
@@ -125,7 +131,10 @@ def load_saved_defaults():
         "aruco_bank_size": int_value("aruco/bank_size", 6),
         "aruco_workers": int_value("aruco/workers", max(1, min(15, (os.cpu_count() or 2) - 1))),
         "aruco_detection_workers": max(1, int_value("aruco/detection_workers", 8)),
+        "aruco_crop_margin": "exact" if text_value("aruco/crop_margin", "tag") == "exact" else "tag",
         "aruco_expected_tags": float_value("aruco/expected_tags", 0.0),
+        "aruco_tuning_scope": "folder" if text_value("aruco/tuning_scope", "video") == "folder" else "video",
+        "aruco_auto_tag_size": bool_value("aruco/auto_tag_size", False),
         "aruco_sweep_overrides": aruco_sweep_overrides,
     }
 
@@ -208,7 +217,22 @@ def parse_args():
                         default=saved['aruco_detection_workers'],
                         help='Concurrent ArUco detector calls per frame (default: saved setting or 8; 1 = serial). '
                              'Separate from --aruco-workers, which controls parameter optimization.')
+    parser.add_argument('--aruco-full-frame', action='store_true',
+                        help='Search the whole frame for tags instead of only around each bee. Slower; reads '
+                             'what --aruco-crop-margin exact reads.')
+    parser.add_argument('--aruco-crop-margin', choices=['exact', 'tag'], default=saved['aruco_crop_margin'],
+                        help="How far the tag search around each bee extends past its box (default: saved "
+                             "setting or tag). 'exact' reads what a whole-frame search reads; 'tag' only "
+                             "leaves room for the largest allowed tag: much smaller crops and faster, but a "
+                             "rare borderline read can be lost or its corners move.")
     parser.add_argument("--expected-tags", type=float, default=saved["aruco_expected_tags"])
+    parser.add_argument("--aruco-tune-per", choices=["video", "folder"], default=saved["aruco_tuning_scope"],
+                        help="Tune the ArUco parameter bank for each video, or once for each folder of videos "
+                             "(e.g. one colony-day) on frames spread across that folder's videos in the batch.")
+    parser.add_argument("--aruco-auto-tag-size", action=argparse.BooleanOptionalAction,
+                        default=saved["aruco_auto_tag_size"],
+                        help="Measure tag sizes on the tuning frames and set the sweep's max perimeter from the "
+                             "largest tag (+10%%), instead of --aruco-sweep-max-perimeter.")
     parser.add_argument(
         "--aruco-sweep-min-perimeter",
         type=float,
@@ -407,6 +431,8 @@ def build_config(args):
         "fps_override": getattr(args, 'fps_override', None),
         "enable_aruco": not args.no_aruco,
         "aruco_detection_workers": args.aruco_detection_workers,
+        "aruco_full_frame": bool(getattr(args, 'aruco_full_frame', False)),
+        "aruco_crop_margin": getattr(args, 'aruco_crop_margin', 'tag'),
         "aruco_dictionary": args.aruco_dictionary,
         "aruco_dictionary_mode": "single",
         "tag_list_path": str(args.tag_map.expanduser()) if args.tag_map else None,
@@ -423,6 +449,8 @@ def build_config(args):
             "bank_size": args.aruco_bank_size,
             "expected_tags": args.expected_tags if args.expected_tags > 0 else None,
             "sweep_overrides": build_aruco_sweep_overrides(args),
+            "tuning_scope": getattr(args, "aruco_tune_per", "video"),
+            "auto_tag_size": bool(getattr(args, "aruco_auto_tag_size", False)),
         },
         "output_folder": str(output_folder),
         "resume_completed_videos": args.resume,

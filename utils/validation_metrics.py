@@ -378,17 +378,26 @@ def mask_centroid(mask: np.ndarray) -> Tuple[float, float]:
     return (centroid_x, centroid_y)
 
 
-def mask_to_simplified_polygons(mask: np.ndarray, epsilon_percent: float = 2.0) -> List[List[List[float]]]:
+def mask_to_simplified_polygons(mask: np.ndarray, epsilon_percent: float = 2.0,
+                                offset: Tuple[int, int] = (0, 0)) -> List[List[List[float]]]:
     """
     Convert a binary mask to simplified external polygon contours.
 
     Returns one polygon for each external contour, sorted largest area first.
+
+    offset: (x, y) of mask[0, 0] in the frame, when mask is a rectangle cut out of a larger
+    mask. The outlines are moved there before anything is measured, so they are the outlines
+    the larger mask gives as long as the rectangle holds all of its pixels (OpenCV traces an
+    image as if it were surrounded by empty pixels, so the rectangle can be tight).
     """
     import cv2
 
     contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return []
+    if offset[0] or offset[1]:
+        shift = np.array([int(offset[0]), int(offset[1])], dtype=contours[0].dtype)
+        contours = [contour + shift for contour in contours]
 
     polygons = []
     contours = sorted(contours, key=cv2.contourArea, reverse=True)
@@ -455,7 +464,10 @@ def polygons_to_string(polygons: List[List[List[float]]], separator: str = "|") 
 
 
 def mask_to_polygons_string(mask: np.ndarray, epsilon_percent: float = 2.0,
-                            separator: str = "|") -> str:
-    """Convert all external contours in a mask to one CSV-safe polygon string."""
-    polygons = mask_to_simplified_polygons(mask, epsilon_percent=epsilon_percent)
+                            separator: str = "|", offset: Tuple[int, int] = (0, 0)) -> str:
+    """Convert all external contours in a mask to one CSV-safe polygon string.
+
+    offset: see mask_to_simplified_polygons.
+    """
+    polygons = mask_to_simplified_polygons(mask, epsilon_percent=epsilon_percent, offset=offset)
     return polygons_to_string(polygons, separator=separator)

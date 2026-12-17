@@ -3,6 +3,7 @@ Frame-by-frame video processor for batch inference with tracking and ArUco
 """
 
 import cv2
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import numpy as np
 import time
@@ -19,6 +20,10 @@ try:
 except ImportError:
     TORCH_AVAILABLE = False
 
+from core.box_mask import (
+    BoxMask, BoxMaskDetection, add_mask_to_counts, box_contact_stats, box_mask_from_model,
+    contact_region, has_mask, mask_of, may_touch, nearest_maps, nearest_pixel_tree,
+)
 from core.brood_inference import BroodVideoWriter, brood_model_classes, brood_evidence
 from core.gpu import gpu_memory_in_use, release_gpu_memory, synchronize_gpu
 from core.categories import BROOD_CATEGORIES, category_label
@@ -27,6 +32,34 @@ from core.marker_detector import MarkerDetector
 from core.temporal_hive_prior import TemporalHiveOverlap, TemporalChamberStabilizer
 from core.temporal_hive_visualization import TemporalHiveOverlayWriter, resolve_hive_overlay_mode
 from utils.validation_metrics import distance_between_masks, mask_to_polygons_string
+
+
+def mask_pixels_and_centroid(mask: np.ndarray) -> Tuple[int, Optional[Tuple[float, float]]]:
+    """Number of pixels where mask > 0 and their mean (x, y); (0, None) for an empty mask.
+
+    Same numbers as np.argwhere(mask > 0).mean(axis=0): both divide exact integer sums.
+    Reading a full-frame mask that way takes ~18 ms; here only OpenCV's bounding-box scan
+    reads the whole mask, and moments are taken inside the box (<1 ms).
+
+    A BoxMask already is that box, so nothing of frame size is read for it.
+    """
+    if isinstance(mask, BoxMask):
+        return mask.stats()
+    if mask.dtype == np.uint8:
+        binary = mask
+    elif mask.dtype == np.bool_:
+        binary = mask.view(np.uint8)
+    else:
+        binary = (mask > 0).astype(np.uint8)
+    binary = np.ascontiguousarray(binary)
+    x, y, w, h = cv2.boundingRect(binary)
+    if w == 0 or h == 0:
+        return 0, None
+    moments = cv2.moments(binary[y:y + h, x:x + w], binaryImage=True)
+    count = moments['m00']
+    # Shift the box-local sums to frame coordinates before dividing, as numpy's mean does.
+    centroid = (float((moments['m10'] + x * count) / count), float((moments['m01'] + y * count) / count))
+    return int(count), centroid
 
 
 @dataclass
@@ -177,6 +210,36 @@ class BeeTrajectory:
     positions: List[Tuple[int, float, float]] = field(default_factory=list)  # (frame, x, y)
 
 
+class _ModelLookahead:
+    """Does one frame's reading and model work ahead of time, in one background thread.
+
+    start() begins the next frame's work if it has not begun; take() returns its result (and
+    raises what it raised). Only one frame is ever in progress or waiting."""
+
+    def __init__(self, work):
+        self._work = work
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='model-lookahead')
+        self._pending = None
+
+    def start(self):
+        if self._pending is None:
+            self._pending = self._executor.submit(self._work)
+
+    def take(self):
+        self.start()
+        pending, self._pending = self._pending, None
+        return pending.result()
+
+    def close(self):
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            try:
+                pending.result()
+            except Exception:
+                pass  # the frame it was for will not be processed
+        self._executor.shutdown(wait=True)
+
+
 class BatchVideoProcessor:
     """Process video frames with detection, tracking, ArUco, and spatial analysis"""
     
@@ -209,7 +272,12 @@ class BatchVideoProcessor:
                  brood_context_id=None,
                  polygon_epsilon: float = 2.0,
                  fps_override: Optional[float] = None,
-                 aruco_detection_workers: int = 8):
+                 aruco_detection_workers: int = 8,
+                 aruco_search_bee_crops: bool = True,
+                 aruco_bee_crop_margin: str = 'tag',
+                 box_masks: bool = True,
+                 aruco_shared_crop_search: bool = True,
+                 model_lookahead: bool = True):
         """
         Args:
             video_path: Path to video file
@@ -260,6 +328,25 @@ class BatchVideoProcessor:
             polygon_epsilon: Contour simplification percentage for CSV polygons
             fps_override: Measured source FPS for timing and playback, without resampling.
             aruco_detection_workers: Maximum concurrent ArUco detector calls per frame.
+            aruco_search_bee_crops: Search for tags only around each bee's box rather than the
+                whole frame: several times faster once the parameter bank caps tag size (the
+                "daily" profile does); False searches the whole frame.
+            aruco_bee_crop_margin: 'tag' (default) only leaves room for the largest allowed tag
+                around each bee box: small crops, fast, and a rare borderline read can be lost or
+                its corners move. 'exact' pads each box by everything a tag read there can depend
+                on, so crops read what the whole frame reads (see
+                MarkerDetector._bee_crop_padding).
+            box_masks: Keep each bee's mask as a cut-out around the bee (core/box_mask.py)
+                instead of a full-frame array. Same outputs; False is the earlier, slower way.
+            aruco_shared_crop_search: Search each bee crop with all parameter sets together
+                (core/aruco_fast.py) instead of one OpenCV detector call per set. Same tags; it
+                needs the compiled module (native/build_aruco_candidates.sh) and is OpenCV's
+                search without it.
+            model_lookahead: Read the next frame and run the bee and hive models on it in a
+                background thread while the current frame's other steps (tag search, masks,
+                contacts, records) run. Each frame's results are the same; the model time and
+                the rest overlap instead of adding up. Only used when the bee and hive models
+                are the only models, so that one thread at a time uses the device.
         """
         self.fps_override = float(fps_override) if fps_override is not None else None
         if self.fps_override is not None and (not np.isfinite(self.fps_override) or self.fps_override <= 0):
@@ -272,6 +359,14 @@ class BatchVideoProcessor:
         self.chamber_model = chamber_model
         self.pollen_model = pollen_model
         self.polygon_epsilon = polygon_epsilon
+        # Keep each bee's mask as a cut-out (core/box_mask.py), not as a full-frame array.
+        # Same outputs either way; False is the earlier, slower representation.
+        self.box_masks = box_masks
+        self.model_lookahead = bool(model_lookahead)
+        # The bee and hive model results for the frame about to be processed, when the
+        # look-ahead thread has already made them (see _read_and_detect).
+        self._lookahead_models = None
+        self._lookahead_used = False
         self.brood_model = brood_model
         self.temporal_brood_map = temporal_brood_map
         self.brood_preview = brood_preview
@@ -357,8 +452,23 @@ class BatchVideoProcessor:
                 debug=False,  # Disabled for performance (detect_aruco_in_bee_instances is much faster)
                 debug_folder=None,
                 detection_workers=aruco_detection_workers,
+                search_bee_crops=aruco_search_bee_crops,
+                bee_crop_margin=aruco_bee_crop_margin,
+                shared_crop_search=aruco_shared_crop_search,
             )
-        
+            if aruco_search_bee_crops and aruco_shared_crop_search:
+                if self.marker_detector.shared_crop_search:
+                    print("[BatchVideoProcessor] Tag search: all parameter sets of a bee crop together "
+                          "(compiled search, spot-checked against OpenCV's detector)")
+                else:
+                    print("[BatchVideoProcessor] Tag search: OpenCV's detector, one call per parameter set. "
+                          "The faster shared search gives the same tags; build it with "
+                          "native/build_aruco_candidates.sh")
+        # The hive model's frame-size masks for the frame being processed (see _hive_frame_masks).
+        self._hive_frame_masks_cache = None
+        # Pixel count and centroid per mask, computed once per frame (see _mask_stats).
+        self._mask_stats_cache: Dict[int, Tuple[np.ndarray, Tuple[int, Optional[Tuple[float, float]]]]] = {}
+
         # Data storage
         self.bee_detections: List[BeeDetectionData] = []
         self.bee_interactions: List[BeeInteractionData] = []
@@ -635,50 +745,76 @@ class BatchVideoProcessor:
                 f'(requested {self.marker_detector.detection_workers}; '
                 f'OpenCV threads unchanged: {cv2.getNumThreads()})'
             )
+            if self.marker_detector.search_bee_crops:
+                self._log(f'  ArUco search: around each bee, {self.marker_detector.bee_crop_margin} margin')
+            else:
+                self._log('  ArUco search: whole frame')
         if self.max_frames is not None and total_frames > 0:
             total_frames = min(total_frames, self.max_frames)
         frame_number = 0
         
         # For progress reporting
         last_reported_percent = -1
-        
-        while True:
-            if self.max_frames is not None and frame_number >= self.max_frames:
-                break
 
-            if self._should_stop():
-                self.was_stopped = True
-                self._log(f"  Stop requested before frame {frame_number + 1}")
-                break
+        def out_of_memory(error, number):
+            if "out of memory" in str(error).lower() and TORCH_AVAILABLE:
+                self._log(f"  ❌ Out of memory at frame {number}{self._gpu_memory_text()}")
+                self._cleanup_memory()
 
-            ret, frame = cap.read()
-            if not ret:
-                break
-            
-            frame_number += 1
-            self.frame_count = frame_number
-            
-            # Report progress every 10%
-            if total_frames > 0:
-                percent_complete = int((frame_number / total_frames) * 100)
-                if percent_complete % 10 == 0 and percent_complete != last_reported_percent:
-                    self._log(f"  Progress: {frame_number}/{total_frames} frames ({percent_complete}%)")
-                    last_reported_percent = percent_complete
-            
-            # Process this frame
-            try:
-                self._process_frame(frame, frame_number)
-            except RuntimeError as e:
-                if "out of memory" in str(e).lower() and TORCH_AVAILABLE:
-                    self._log(f"  ❌ Out of memory at frame {frame_number}{self._gpu_memory_text()}")
-                    self._cleanup_memory()
-                raise
+        lookahead = None
+        if self._model_lookahead_possible():
+            lookahead = _ModelLookahead(lambda: self._read_and_detect(cap))
+            self._lookahead_used = True
+            self._log('  Bee and hive models: run for the next frame while each frame is processed')
+        try:
+            while True:
+                if self.max_frames is not None and frame_number >= self.max_frames:
+                    break
 
-            if self._should_stop():
-                self.was_stopped = True
-                self._log(f"  Stop requested after frame {frame_number}")
-                break
-        
+                if self._should_stop():
+                    self.was_stopped = True
+                    self._log(f"  Stop requested before frame {frame_number + 1}")
+                    break
+
+                if lookahead is None:
+                    ret, frame = cap.read()
+                else:
+                    try:
+                        ret, frame, self._lookahead_models = lookahead.take()
+                    except RuntimeError as e:
+                        out_of_memory(e, frame_number + 1)
+                        raise
+                if not ret:
+                    break
+
+                frame_number += 1
+                self.frame_count = frame_number
+                if lookahead is not None and (self.max_frames is None or frame_number < self.max_frames):
+                    lookahead.start()  # the next frame, while this one is processed
+
+                # Report progress every 10%
+                if total_frames > 0:
+                    percent_complete = int((frame_number / total_frames) * 100)
+                    if percent_complete % 10 == 0 and percent_complete != last_reported_percent:
+                        self._log(f"  Progress: {frame_number}/{total_frames} frames ({percent_complete}%)")
+                        last_reported_percent = percent_complete
+
+                # Process this frame
+                try:
+                    self._process_frame(frame, frame_number)
+                except RuntimeError as e:
+                    out_of_memory(e, frame_number)
+                    raise
+
+                if self._should_stop():
+                    self.was_stopped = True
+                    self._log(f"  Stop requested after frame {frame_number}")
+                    break
+        finally:
+            self._lookahead_models = None
+            if lookahead is not None:
+                lookahead.close()  # let a frame in progress finish before the video is closed
+
         cap.release()
         self._close_streaming_visualization()
 
@@ -691,21 +827,10 @@ class BatchVideoProcessor:
         
         return True
     
-    def _process_frame(self, frame: np.ndarray, frame_number: int):
-        """Process a single frame"""
-        frame_start = time.perf_counter()
-        frame_timings = {}
+    def _run_bee_and_hive_models(self, frame: np.ndarray):
+        """Run the bee model and, if there is one, the hive model on a frame.
 
-        # 1. Run chamber detection (YOLO) and establish left-to-right ordering
-        t0 = time.perf_counter()
-        chambers_detected = self._detect_chambers(frame)
-        chambers_detected = self._prepare_temporal_chambers(chambers_detected, frame.shape[:2])
-        # Only store for visualization if requested (saves memory)
-        store_frame_masks = self._should_store_masks_for_frame(frame_number)
-        if store_frame_masks:
-            self.chambers_by_frame[frame_number] = chambers_detected
-        self._record_timing('chamber_detection', time.perf_counter() - t0, frame_timings)
-        
+        Returns (bee results, hive results or None, bee seconds, hive seconds)."""
         # 2. Run bee detection
         t0 = time.perf_counter()
         # Use inference_mode to prevent autograd graph buildup in GPU memory
@@ -728,8 +853,8 @@ class BatchVideoProcessor:
                 verbose=False
             )
         self._sync_cuda()
-        self._record_timing('bee_detection', time.perf_counter() - t0, frame_timings)
-        
+        bee_seconds = time.perf_counter() - t0
+
         # 3. Run hive detection, if available
         t0 = time.perf_counter()
         hive_results = None
@@ -752,7 +877,68 @@ class BatchVideoProcessor:
                     verbose=False
                 )
         self._sync_cuda()
-        self._record_timing('hive_detection', time.perf_counter() - t0, frame_timings)
+        return bee_results, hive_results, bee_seconds, time.perf_counter() - t0
+
+    def _model_lookahead_possible(self) -> bool:
+        """Whether the next frame's bee and hive models can run while this frame is processed.
+
+        Not with a chamber, pollen or brood model: those run in the middle of a frame, and
+        two threads would then be using the device at once."""
+        return (self.model_lookahead and self.bee_model is not None and self.chamber_model is None
+                and self.pollen_model is None and self.brood_model is None)
+
+    @staticmethod
+    def _results_in_main_memory(results):
+        """Model results copied off the device (the same values)."""
+        if results is None:
+            return None
+        try:
+            return [result.cpu() for result in results]
+        except (AttributeError, TypeError):
+            return results
+
+    def _read_and_detect(self, cap):
+        """The look-ahead thread's work for one frame: read it and run the bee and hive models.
+
+        Returns (read ok, frame, model results as _run_bee_and_hive_models returns them). The
+        results are brought off the device here, so that while this thread works on the next
+        frame the caller's thread never touches the device."""
+        ret, frame = cap.read()
+        if not ret:
+            return False, None, None
+        bee_results, hive_results, bee_seconds, hive_seconds = self._run_bee_and_hive_models(frame)
+        t0 = time.perf_counter()
+        bee_results = self._results_in_main_memory(bee_results)
+        t1 = time.perf_counter()
+        hive_results = self._results_in_main_memory(hive_results)
+        return True, frame, (bee_results, hive_results, bee_seconds + t1 - t0,
+                             hive_seconds + time.perf_counter() - t1)
+
+    def _process_frame(self, frame: np.ndarray, frame_number: int):
+        """Process a single frame"""
+        frame_start = time.perf_counter()
+        frame_timings = {}
+        self._mask_stats_cache.clear()  # don't keep the previous frame's masks alive
+        self._hive_frame_masks_cache = None
+
+        # 1. Run chamber detection (YOLO) and establish left-to-right ordering
+        t0 = time.perf_counter()
+        chambers_detected = self._detect_chambers(frame)
+        chambers_detected = self._prepare_temporal_chambers(chambers_detected, frame.shape[:2])
+        # Only store for visualization if requested (saves memory)
+        store_frame_masks = self._should_store_masks_for_frame(frame_number)
+        if store_frame_masks:
+            self.chambers_by_frame[frame_number] = chambers_detected
+        self._record_timing('chamber_detection', time.perf_counter() - t0, frame_timings)
+        
+        # 2-3. Bee and hive detection: already done by the look-ahead thread, or done here
+        ready, self._lookahead_models = self._lookahead_models, None
+        if ready is None:
+            ready = self._run_bee_and_hive_models(frame)
+        bee_results, hive_results, bee_seconds, hive_seconds = ready
+        del ready
+        self._record_timing('bee_detection', bee_seconds, frame_timings)
+        self._record_timing('hive_detection', hive_seconds, frame_timings)
 
         # 4. Run pollen detection, if available. Prior-only replays only need it
         # when pollen pixels should be excluded from temporal hive evidence.
@@ -855,7 +1041,12 @@ class BatchVideoProcessor:
 
             # 9. Save chamber frame data (hive pixels per chamber)
             for chamber_id, hive_mask in hive_masks_by_chamber.items():
-                hive_pixels = int(np.sum(hive_mask > 0)) if hive_mask is not None else None
+                if hive_mask is None:
+                    hive_pixels = None
+                elif hive_mask.dtype == np.uint8 and hive_mask.ndim == 2:
+                    hive_pixels = int(cv2.countNonZero(hive_mask))
+                else:
+                    hive_pixels = int(np.sum(hive_mask > 0))
 
                 self.chamber_frame_data.append(ChamberFrameData(
                     video_id=self.video_id,
@@ -1062,7 +1253,7 @@ class BatchVideoProcessor:
             return 0
         
         # Get bee centroid
-        bee_centroid = self._get_centroid(bee_detection.bbox, bee_detection.mask)
+        bee_centroid = self._get_centroid(bee_detection.bbox, mask_of(bee_detection))
         bee_x, bee_y = int(bee_centroid[0]), int(bee_centroid[1])
         
         # Check which chamber mask contains the bee's centroid
@@ -1106,10 +1297,22 @@ class BatchVideoProcessor:
                 else:
                     self._log(f"  ArUco disabled; bbox detections will not allocate rectangular masks.")
         
+        box_masks = self._model_box_masks(yolo_result) if has_masks and self.box_masks else None
+
         for idx in range(len(boxes)):
             bbox = boxes[idx]
             conf = float(confidences[idx])
-            
+
+            if box_masks is not None:
+                detections.append(BoxMaskDetection(
+                    bbox=bbox,
+                    box_mask=box_masks[idx],
+                    confidence=conf,
+                    source='yolo',
+                    instance_id=None
+                ))
+                continue
+
             mask = None
             if has_masks:
                 mask = yolo_result.masks.data[idx].detach().cpu().numpy()
@@ -1149,7 +1352,7 @@ class BatchVideoProcessor:
             detections.append(det)
 
         if self.verbose_output and self.bee_model_type == 'segmentation':
-            missing_masks = sum(1 for det in detections if det.mask is None)
+            missing_masks = sum(1 for det in detections if not has_mask(det))
             if missing_masks:
                 self._log(
                     f"  ⚠ Frame {self.frame_count}: segmentation model returned "
@@ -1158,6 +1361,35 @@ class BatchVideoProcessor:
         
         return detections
     
+    def _model_box_masks(self, yolo_result) -> Optional[List[BoxMask]]:
+        """Every mask of a model result as a BoxMask at frame size.
+
+        None when that cannot be done with the same pixels as the full-frame conversion
+        (see nearest_maps); the caller then makes full-frame arrays as before.
+        """
+        data = yolo_result.masks.data
+        frame_shape = (int(yolo_result.orig_shape[0]), int(yolo_result.orig_shape[1]))
+        mask_shape = (int(data.shape[-2]), int(data.shape[-1]))
+        try:
+            dtype_name = np.dtype(str(data.dtype).replace('torch.', '')).name
+        except TypeError:
+            return None
+        maps = nearest_maps(mask_shape, frame_shape, dtype_name)
+        if maps is None:
+            return None
+        # Threshold where the masks are (one small transfer from the GPU instead of one
+        # full-size array per bee); the comparison is the one made after resizing before.
+        binary = data > 0.5
+        if not isinstance(binary, np.ndarray):
+            binary = binary.detach().cpu().numpy()
+        binary = np.ascontiguousarray(binary).view(np.uint8)
+        if self.verbose_output and self.frame_count == 1 and len(binary) and mask_shape != frame_shape:
+            self._log(f"[MASK RESIZE DEBUG]")
+            self._log(f"  Original mask shape: {mask_shape}")
+            self._log(f"  yolo_result.orig_shape: {yolo_result.orig_shape}")
+            self._log(f"  Frame-size masks are kept as cut-outs (core/box_mask.py)")
+        return [box_mask_from_model(binary[idx], frame_shape, maps) for idx in range(len(binary))]
+
     def _apply_tracking(self, detections: List[Detection], frame_number: int) -> List[Detection]:
         """Apply tracking algorithm to assign IDs"""
         if not detections:
@@ -1258,7 +1490,7 @@ class BatchVideoProcessor:
                     'shape': mask.shape,
                 }
             data = accumulated[key]
-            data['accumulated_mask'] += mask > 0
+            add_mask_to_counts(data['accumulated_mask'], mask)
             data['frame_count'] += 1
 
     def _accumulate_export_masks(self, hive_masks_by_chamber: Dict, chambers_detected: Dict,
@@ -1309,7 +1541,7 @@ class BatchVideoProcessor:
                     'shape': mask.shape,
                 }
             data = self.accumulated_hive_masks[key]
-            data['accumulated_mask'] += mask > 0
+            add_mask_to_counts(data['accumulated_mask'], mask)
             data['frame_count'] += 1
 
         for chamber_id, chamber_info in chambers_detected.items():
@@ -1344,17 +1576,8 @@ class BatchVideoProcessor:
         if hive_result is None or hive_result.masks is None or len(hive_result.masks) == 0:
             return hive_instances_by_chamber
 
-        for idx in range(len(hive_result.masks)):
-            mask = hive_result.masks.data[idx].detach().cpu().numpy()
-            if mask.shape[:2] != hive_result.orig_shape[:2]:
-                mask = cv2.resize(
-                    mask,
-                    (hive_result.orig_shape[1], hive_result.orig_shape[0]),
-                    interpolation=cv2.INTER_NEAREST
-                )
-            mask = (mask > 0.5).astype(np.uint8)
-
-            if not np.any(mask > 0):
+        for mask in self._hive_frame_masks(hive_result):
+            if self._mask_stats(mask)[0] == 0:
                 continue
 
             if not chambers_detected:
@@ -1376,15 +1599,41 @@ class BatchVideoProcessor:
                 hive_instances_by_chamber[best_chamber_id].append(mask)
 
         def centroid_sort_key(mask):
-            coords = np.argwhere(mask > 0)
-            if len(coords) == 0:
+            # Mean (x, y) of the mask's pixels: the numbers np.argwhere(mask > 0) gives,
+            # from sums taken inside the mask's bounding box (see mask_pixels_and_centroid).
+            centroid = self._mask_stats(mask)[1]
+            if centroid is None:
                 return (float('inf'), float('inf'))
-            return (float(np.mean(coords[:, 1])), float(np.mean(coords[:, 0])))
+            return centroid
 
         for chamber_id in hive_instances_by_chamber:
             hive_instances_by_chamber[chamber_id].sort(key=centroid_sort_key)
 
         return hive_instances_by_chamber
+
+    def _hive_frame_masks(self, hive_result) -> List[np.ndarray]:
+        """The hive model's masks for this frame at frame size (uint8, 0 or 1), in model order.
+
+        Converted once per frame: the combined mask and the separate instances are both made
+        from these. Callers must not change them in place.
+        """
+        if hive_result is None or hive_result.masks is None or len(hive_result.masks) == 0:
+            return []
+        cached = self._hive_frame_masks_cache
+        if cached is not None and cached[0] is hive_result:
+            return cached[1]
+        masks = []
+        for idx in range(len(hive_result.masks)):
+            mask = hive_result.masks.data[idx].detach().cpu().numpy()
+            if mask.shape[:2] != hive_result.orig_shape[:2]:
+                mask = cv2.resize(mask, (hive_result.orig_shape[1], hive_result.orig_shape[0]),
+                                  interpolation=cv2.INTER_NEAREST)
+            # A uint8 mask of zeros and ones is already what the threshold returns.
+            if not (mask.dtype == np.uint8 and mask.ndim == 2 and cv2.minMaxLoc(mask)[1] <= 1):
+                mask = (mask > 0.5).astype(np.uint8)
+            masks.append(mask)
+        self._hive_frame_masks_cache = (hive_result, masks)
+        return masks
 
     def _extract_hive_masks(self, hive_result, chambers_detected: Dict) -> Dict[int, Optional[np.ndarray]]:
         """
@@ -1404,17 +1653,11 @@ class BatchVideoProcessor:
             if hive_result.masks is not None and len(hive_result.masks) > 0:
                 # Combine all hive masks
                 combined_mask = None
-                for idx in range(len(hive_result.masks)):
-                    mask = hive_result.masks.data[idx].detach().cpu().numpy()
-                    if mask.shape[:2] != hive_result.orig_shape[:2]:
-                        mask = cv2.resize(mask, (hive_result.orig_shape[1], hive_result.orig_shape[0]),
-                                        interpolation=cv2.INTER_NEAREST)
-                    mask = (mask > 0.5).astype(np.uint8)
-                    
+                for mask in self._hive_frame_masks(hive_result):
                     if combined_mask is None:
-                        combined_mask = mask
+                        combined_mask = mask.copy()  # the instances keep their own arrays
                     else:
-                        combined_mask = np.maximum(combined_mask, mask)
+                        np.maximum(combined_mask, mask, out=combined_mask)
                 
                 hive_masks_by_chamber[0] = combined_mask
             else:
@@ -1423,15 +1666,7 @@ class BatchVideoProcessor:
             return hive_masks_by_chamber
         
         # Extract all hive masks
-        hive_masks = []
-        if hive_result.masks is not None and len(hive_result.masks) > 0:
-            for idx in range(len(hive_result.masks)):
-                mask = hive_result.masks.data[idx].detach().cpu().numpy()
-                if mask.shape[:2] != hive_result.orig_shape[:2]:
-                    mask = cv2.resize(mask, (hive_result.orig_shape[1], hive_result.orig_shape[0]),
-                                    interpolation=cv2.INTER_NEAREST)
-                mask = (mask > 0.5).astype(np.uint8)
-                hive_masks.append(mask)
+        hive_masks = list(self._hive_frame_masks(hive_result))
         
         # Assign each hive mask to the chamber with maximum overlap
         if hive_masks:
@@ -1535,10 +1770,10 @@ class BatchVideoProcessor:
 
     def _mask_centroid(self, mask: Optional[np.ndarray], bbox=None) -> Tuple[float, float]:
         """Return mask centroid, falling back to bbox center when needed."""
-        if mask is not None and np.any(mask > 0):
-            coords = np.argwhere(mask > 0)
-            centroid_y, centroid_x = coords.mean(axis=0)
-            return (float(centroid_x), float(centroid_y))
+        if mask is not None:
+            _, centroid = mask_pixels_and_centroid(mask)
+            if centroid is not None:
+                return centroid
 
         if bbox is not None:
             x1, y1, x2, y2 = [float(v) for v in bbox]
@@ -1698,18 +1933,8 @@ class BatchVideoProcessor:
         pollen_masks = {}
         if self.compute_spatial_metrics:
             t_spatial = time.perf_counter()
-            for chamber_id, hive_mask in hive_masks_by_chamber.items():
-                if hive_mask is not None and np.sum(hive_mask) > 0:
-                    # Extract hive pixel coordinates once per chamber
-                    hive_coords = np.argwhere(hive_mask > 0)  # Shape: (N, 2) as (y, x)
-                    if len(hive_coords) > 0:
-                        # Swap to (x, y) for consistency and build KDTree
-                        hive_coords_xy = hive_coords[:, [1, 0]]  # Now (x, y)
-                        hive_kdtrees[chamber_id] = cKDTree(hive_coords_xy)
-                    else:
-                        hive_kdtrees[chamber_id] = None
-                else:
-                    hive_kdtrees[chamber_id] = None
+            # The hive trees are built per chamber below, when its bees' centroids are known:
+            # nearest_pixel_tree needs them to leave out the pixels that cannot be nearest.
 
             for chamber_id, pollen_balls in pollen_by_chamber.items():
                 pollen_coords = []
@@ -1743,11 +1968,14 @@ class BatchVideoProcessor:
             # Calculate centroids for all bees in this chamber (vectorize)
             bee_centroids = []
             for bee in bees:
-                centroid = self._get_centroid(bee.bbox, bee.mask)
+                centroid = self._get_centroid(bee.bbox, mask_of(bee))
                 bee_centroids.append(centroid)
 
             if self.compute_spatial_metrics:
                 t_spatial = time.perf_counter()
+                hive_mask = hive_masks_by_chamber.get(chamber_id)
+                if hive_mask is not None:
+                    hive_kdtree = nearest_pixel_tree(hive_mask, bee_centroids)
                 distance_matrix = self._calculate_bee_distance_matrix(bees, bee_centroids)
                 self._record_timing('spatial_metrics', time.perf_counter() - t_spatial, frame_timings)
             else:
@@ -1813,7 +2041,7 @@ class BatchVideoProcessor:
                 # Get ArUco code (if detected)
                 t_record = time.perf_counter()
                 aruco_code = self.bee_to_aruco.get(bee.instance_id, "")
-                pred_polygon = self._mask_to_polygon_string(bee.mask)
+                pred_polygon = self._mask_to_polygon_string(mask_of(bee))
                 
                 # Save bee detection data
                 bbox_x, bbox_y, bbox_x2, bbox_y2 = bee.bbox
@@ -1903,7 +2131,7 @@ class BatchVideoProcessor:
                             # No previous mask found - store None (this will fall back to bbox in visualization)
                             self.bee_masks_by_frame[frame_number][bee.instance_id] = None
 
-                if self.verbose_output and self._should_store_masks_for_frame(frame_number) and bee.mask is None:
+                if self.verbose_output and self._should_store_masks_for_frame(frame_number) and not has_mask(bee):
                     self._log(
                         f"  ⚠ Frame {frame_number}: no segmentation mask stored for "
                         f"bee ID {bee.instance_id}; visualization will use bbox if no previous mask exists"
@@ -1939,19 +2167,27 @@ class BatchVideoProcessor:
         if n_bees <= 1:
             return
 
+        masks = [mask_of(bee) for bee in bees]
+        # Cut-out masks say at once which pairs are too far apart to touch: most of them.
+        near = None
+        if all(mask is None or isinstance(mask, BoxMask) for mask in masks):
+            near = may_touch(masks)
+
         for i in range(n_bees):
             bee_a = bees[i]
-            if bee_a.instance_id is None or bee_a.mask is None:
+            if bee_a.instance_id is None or masks[i] is None:
                 continue
 
             for j in range(i + 1, n_bees):
+                if near is not None and not near[i, j]:
+                    continue
                 bee_b = bees[j]
-                if bee_b.instance_id is None or bee_b.mask is None:
+                if bee_b.instance_id is None or masks[j] is None:
                     continue
 
                 touching, overlap_pixels, contact_pixels = self._mask_contact_stats(
-                    bee_a.mask,
-                    bee_b.mask,
+                    masks[i],
+                    masks[j],
                     bee_a.bbox,
                     bee_b.bbox,
                 )
@@ -1982,6 +2218,16 @@ class BatchVideoProcessor:
         if mask_a is None or mask_b is None:
             return False, 0, 0
 
+        if isinstance(mask_a, BoxMask) and isinstance(mask_b, BoxMask):
+            # Same rectangle and same counts as below, worked out where the cut-outs meet.
+            region = contact_region(bbox_a, bbox_b, mask_a.shape)
+            overlap_pixels, contact_pixels = box_contact_stats(mask_a, mask_b, region)
+            return contact_pixels > 0, overlap_pixels, contact_pixels
+        if isinstance(mask_a, BoxMask):
+            mask_a = mask_a.full()
+        if isinstance(mask_b, BoxMask):
+            mask_b = mask_b.full()
+
         frame_h, frame_w = mask_a.shape[:2]
         ax1, ay1, ax2, ay2 = [float(v) for v in bbox_a]
         bx1, by1, bx2, by2 = [float(v) for v in bbox_b]
@@ -2007,9 +2253,10 @@ class BatchVideoProcessor:
 
     def _bee_mask_pixels(self, bee: Detection) -> Optional[int]:
         """Return true segmentation area when the bee model is segmentation-based."""
-        if self.bee_model_type != 'segmentation' or bee.mask is None:
+        mask = mask_of(bee)
+        if self.bee_model_type != 'segmentation' or mask is None:
             return None
-        return int(np.sum(bee.mask > 0))
+        return self._mask_stats(mask)[0]
 
     def _pollen_overlap_metrics(
         self,
@@ -2025,8 +2272,11 @@ class BatchVideoProcessor:
         }
         if not pollen_model_available:
             return empty
-        if bee.mask is None:
+        box_mask = mask_of(bee)
+        if box_mask is None:
             return empty
+        if isinstance(box_mask, BoxMask):
+            return self._box_pollen_overlap_metrics(box_mask, pollen_mask, empty)
 
         bee_pixels = bee.mask > 0
         bee_pixel_count = int(np.sum(bee_pixels))
@@ -2044,6 +2294,33 @@ class BatchVideoProcessor:
             return empty
 
         overlap_pixels = int(np.logical_and(bee_pixels, pollen_mask > 0).sum())
+        return {
+            'on_pollen_ball': overlap_pixels > 0,
+            'pollen_overlap_pixels': overlap_pixels,
+            'pollen_overlap_fraction': float(overlap_pixels / bee_pixel_count),
+        }
+
+    @staticmethod
+    def _box_pollen_overlap_metrics(box_mask: BoxMask, pollen_mask: Optional[np.ndarray],
+                                    empty: Dict[str, Optional[float]]) -> Dict[str, Optional[float]]:
+        """_pollen_overlap_metrics for a cut-out bee mask: the pollen mask is read only there."""
+        bee_pixel_count = box_mask.stats()[0]
+        if bee_pixel_count == 0:
+            return empty
+
+        if pollen_mask is None or not np.any(pollen_mask > 0):
+            return {
+                'on_pollen_ball': False,
+                'pollen_overlap_pixels': 0,
+                'pollen_overlap_fraction': 0.0,
+            }
+
+        if pollen_mask.shape[:2] != box_mask.shape[:2]:
+            return empty
+
+        pollen_here = pollen_mask[box_mask.y:box_mask.y + box_mask.height,
+                                  box_mask.x:box_mask.x + box_mask.width]
+        overlap_pixels = int(np.logical_and(box_mask.pixels > 0, pollen_here > 0).sum())
         return {
             'on_pollen_ball': overlap_pixels > 0,
             'pollen_overlap_pixels': overlap_pixels,
@@ -2215,17 +2492,22 @@ class BatchVideoProcessor:
             self._log(f"Total detections: {len(bee_detections)}")
             
             dets_with_id = sum(1 for det in bee_detections if det.instance_id is not None)
-            dets_with_mask = sum(1 for det in bee_detections if det.mask is not None)
-            dets_with_both = sum(1 for det in bee_detections if det.instance_id is not None and det.mask is not None)
+            dets_with_mask = sum(1 for det in bee_detections if has_mask(det))
+            dets_with_both = sum(1 for det in bee_detections if det.instance_id is not None and has_mask(det))
             
             self._log(f"  Detections with instance_id: {dets_with_id}")
             self._log(f"  Detections with mask: {dets_with_mask}")
             self._log(f"  Detections with BOTH (valid for ArUco): {dets_with_both}")
             
             if dets_with_mask > 0:
-                sample = next((det for det in bee_detections if det.mask is not None), None)
+                sample = next((det for det in bee_detections if has_mask(det)), None)
                 if sample:
-                    self._log(f"  Sample mask: shape={sample.mask.shape}, dtype={sample.mask.dtype}, range=[{sample.mask.min()}, {sample.mask.max()}]")
+                    sample_mask = mask_of(sample)
+                    if isinstance(sample_mask, BoxMask):
+                        low, high = sample_mask.value_range()
+                        self._log(f"  Sample mask: shape={sample_mask.shape}, dtype=uint8, range=[{low}, {high}]")
+                    else:
+                        self._log(f"  Sample mask: shape={sample_mask.shape}, dtype={sample_mask.dtype}, range=[{sample_mask.min()}, {sample_mask.max()}]")
                     self._log(f"  Sample has instance_id: {sample.instance_id is not None} (id={sample.instance_id})")
             self._log("=" * 35 + "\n")
         
@@ -2241,24 +2523,22 @@ class BatchVideoProcessor:
         # Convert Detection objects to annotation format for marker detector
         annotations = []
         for det in bee_detections:
-            if det.instance_id is None or det.mask is None:
+            det_mask = mask_of(det)
+            if det.instance_id is None or det_mask is None:
                 continue
             
             # Convert bbox to [x, y, w, h] format
             x1, y1, x2, y2 = det.bbox
             bbox = [x1, y1, x2 - x1, y2 - y1]
-            
-            # Convert mask from 0/255 to 0/1 format if needed
-            mask = det.mask
-            if mask.max() > 1:
-                mask = (mask > 127).astype(np.uint8)
-            
+
+            # Tags are matched by box; the matcher reads the mask only as mask > 0 for its debug
+            # message, so the 0/255 mask goes in as is (converting it cost ~6 ms per bee).
             annotations.append({
                 'instance_id': det.instance_id,
                 'mask_id': det.instance_id,
                 'category': 'bee',
                 'bbox': bbox,
-                'mask': mask
+                'mask': det_mask
             })
         
         if not annotations:
@@ -2270,6 +2550,10 @@ class BatchVideoProcessor:
             annotations=annotations,
             reject_multiple=True  # Reject bees with multiple ArUco codes
         )
+        # Apply the identity rules (and record observations) in the frame's bee order, not in the
+        # order tags happened to be found, which differs between whole-frame and bee-crop search.
+        bee_order = {annotation['instance_id']: index for index, annotation in enumerate(annotations)}
+        detections = dict(sorted(detections.items(), key=lambda item: bee_order.get(item[0], len(bee_order))))
         frame_summary['matched'] = len(detections)
         
         # Build reverse mapping: aruco_code -> list of instance_ids in this frame
@@ -2568,14 +2852,28 @@ class BatchVideoProcessor:
         
         self._log_verbose(f"    Merged bee {source_id} → {target_id} (ArUco {aruco_code})")
     
+    def _mask_stats(self, mask: np.ndarray) -> Tuple[int, Optional[Tuple[float, float]]]:
+        """mask_pixels_and_centroid, remembered within the current frame.
+
+        Each bee mask is measured several times per frame (chamber assignment, recording, mask
+        area). Entries keep their mask alive, so _process_frame clears them every frame.
+        """
+        if isinstance(mask, BoxMask):
+            return mask.stats()  # kept in the BoxMask itself
+        cached = self._mask_stats_cache.get(id(mask))
+        if cached is not None and cached[0] is mask:
+            return cached[1]
+        stats = mask_pixels_and_centroid(mask)
+        self._mask_stats_cache[id(mask)] = (mask, stats)
+        return stats
+
     def _get_centroid(self, bbox, mask) -> Tuple[float, float]:
         """Get centroid from bbox or mask"""
         if mask is not None:
-            coords = np.argwhere(mask > 0)
-            if len(coords) > 0:
-                y, x = coords.mean(axis=0)
-                return (float(x), float(y))
-        
+            _, centroid = self._mask_stats(mask)
+            if centroid is not None:
+                return centroid
+
         # Fall back to bbox centroid
         x1, y1, x2, y2 = bbox
         return ((x1 + x2) / 2, (y1 + y2) / 2)
@@ -2584,6 +2882,13 @@ class BatchVideoProcessor:
         """Convert a bee mask to a simplified polygon string for CSV export."""
         if mask is None:
             return ""
+
+        if isinstance(mask, BoxMask):
+            # Trace the cut-out and place the outline in the frame: no frame-size array.
+            if mask.pixels.size == 0:
+                return ""
+            return mask_to_polygons_string(mask.pixels, epsilon_percent=self.polygon_epsilon,
+                                           offset=(mask.x, mask.y))
 
         return mask_to_polygons_string((mask > 0).astype(np.uint8), epsilon_percent=self.polygon_epsilon)
 
@@ -3028,6 +3333,9 @@ class BatchVideoProcessor:
                 self._log(f"  {op_name:20s}: {op_time:7.2f}s ({percentage:5.1f}%) - {avg_time*1000:6.1f}ms avg")
         
         if final:
+            if self._lookahead_used:
+                self._log("  (Bee and hive detection ran for the next frame while each frame's other steps "
+                          "ran, so these times add up to more than the time that passed.)")
             self._log(f"{'='*60}\n")
     
     def get_bee_detections(self) -> List[BeeDetectionData]:
