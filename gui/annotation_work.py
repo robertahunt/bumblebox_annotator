@@ -176,6 +176,7 @@ class AnnotationWorkBrowser(QObject):
         form.addRow('Experiment / setup:', browser.experiment)
         form.addRow('Sort:', browser.sort)
         form.addRow(browser.only_mine)
+        form.addRow(browser.title_row)
         form.addRow(window.tracking_filter_checkbox)
         self.clear_filters_button = QPushButton('Clear Filters')
         self.clear_filters_button.setToolTip('Show all videos again (search text is kept)')
@@ -254,7 +255,7 @@ class AnnotationWorkBrowser(QObject):
     def clear_filters(self):
         w, filters = self.window, self.filters
         for combo in (filters.show, filters.presence, filters.split,
-                      w.video_browser.experiment, w.video_split_filter_combo):
+                      w.video_browser.experiment, w.video_browser.assignment_title, w.video_split_filter_combo):
             combo.setCurrentIndex(0)
         w.tracking_filter_checkbox.setChecked(False)
         w.video_browser.only_mine.setChecked(False)

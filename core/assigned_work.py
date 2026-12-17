@@ -326,6 +326,24 @@ def parse_frames(text, available):
     return sorted(result)
 
 
+TITLE_LIMIT = 120
+
+
+def assignment_title(value):
+    """An assignment's title, such as 'Nest maps to finish (2021 colonies)', tidied; None for no title.
+
+    A title names a batch of work for people. It is not part of what makes an assignment: setting or changing
+    it keeps the assignment's id, so a contributor's copy and unpublished edits are not disturbed."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('An assignment title must be text.')
+    title = ' '.join(value.split())
+    if len(title) > TITLE_LIMIT:
+        raise ValueError(f'Keep assignment titles to {TITLE_LIMIT} characters.')
+    return title or None
+
+
 def read_assignments(view):
     path = _safe_child(view.home, ASSIGNMENTS)
     if not path.exists():
@@ -341,6 +359,8 @@ def read_assignments(view):
         _uuid(entry['contributor']['id'])
         if not entry['frames'] or any(type(i) is not int or i < 0 for i in entry['frames']):
             raise ValueError('Invalid assignment frame list.')
+        if entry.get('title') is not None and not isinstance(entry['title'], str):
+            raise ValueError('Invalid assignment title.')
     project_members(data)
     return data
 
@@ -614,6 +634,8 @@ def save_assignments(project, configuration, contributor, videos, expected_revis
             if task_uses_keypoints(task) and (not old or old.get('task') != task) and not keypoints_published:
                 raise ValueError('Turn on keypoints (Project > Keypoints...) and publish the project '
                                  'before assigning keypoint work.')
+            # A choice without 'title' keeps the title it had; a title alone never retires an assignment.
+            title = assignment_title(choice['title']) if 'title' in choice else (old or {}).get('title')
             if old and old['contributor']['id'] == actor['id'] and old['frames'] == frames and old.get('task') == task:
                 updated[video] = dict(old, contributor=actor)
             else:
@@ -621,6 +643,9 @@ def save_assignments(project, configuration, contributor, videos, expected_revis
                                   'frames': frames, 'assigned_at': utc_now()}
                 if task is not None:
                     updated[video]['task'] = task
+            updated[video].pop('title', None)
+            if title:
+                updated[video]['title'] = title
         data = dict(current, revision=str(uuid4()), videos=updated,
                     coordinator={key: contributor[key] for key in ('id', 'name')})
         # An explicit assignment by a director is also enrollment, including
@@ -731,7 +756,7 @@ def assignment_presence(configuration, contributor, project=None, cancelled=lamb
             'projects': [{'id': entry['id'], 'name': entry['name'],
                           'role': 'director' if entry in directors else 'contributor',
                           'videos': {video: {'id': e['id'], 'frames': list(e['frames']),
-                                             'task': e.get('task')}
+                                             'task': e.get('task'), 'title': e.get('title')}
                                      for video, e in entry['data']['videos'].items()
                                      if e['contributor']['id'] == contributor['id']},
                           'count': sum(e['contributor']['id'] == contributor['id']

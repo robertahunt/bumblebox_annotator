@@ -108,14 +108,15 @@ class AssignmentInbox(QWidget):
         self.assignment_summary = text_label()
         detail.addWidget(self.assignment_summary)
         self.videos = QTreeWidget()
-        self.videos.setHeaderLabels(['Assigned video', 'Work on', 'Frames', 'Shared Status'])
+        self.videos.setHeaderLabels(['Assigned video', 'Work on', 'Frames', 'Shared Status', 'Title'])
         self.videos.headerItem().setToolTip(3, 'Published progress on the shared drive, not unuploaded local edits')
+        self.videos.headerItem().setToolTip(4, 'The batch the director named this work for; titled videos come first')
         self.videos.setRootIsDecorated(False)
         self.videos.setAlternatingRowColors(True)
         self.videos.setSelectionMode(QTreeWidget.SelectionMode.NoSelection)
         self.videos.setMinimumHeight(160)
         self.videos.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column in (1, 2, 3):
+        for column in (1, 2, 3, 4):
             self.videos.header().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         detail.addWidget(self.videos, 1)
         self.progress_note = text_label()
@@ -440,10 +441,15 @@ class AssignmentInbox(QWidget):
         self.videos.clear()
         if project:
             from core.annotation_work import task_label
-            for video, assignment in sorted(project.get('videos', {}).items()):
-                row = QTreeWidgetItem([video, task_label(assignment.get('task')), str(len(assignment['frames']))])
+            # Titled batches first, together, so a named batch reads as one list.
+            for video, assignment in sorted(project.get('videos', {}).items(), key=lambda item: (
+                    not item[1].get('title'), (item[1].get('title') or '').casefold(), item[0])):
+                title = assignment.get('title') or ''
+                row = QTreeWidgetItem([video, task_label(assignment.get('task')), str(len(assignment['frames'])),
+                                       '', title])
                 row.setData(0, Qt.ItemDataRole.UserRole, video)
-                row.setToolTip(0, video)
+                row.setToolTip(0, video + ('\n' + title if title else ''))
+                row.setToolTip(4, title)
                 self.videos.addTopLevelItem(row)
         self.videos.setVisible(self.videos.topLevelItemCount() > 0)
         self.copy_changed()

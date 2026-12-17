@@ -4,8 +4,8 @@ from datetime import datetime
 
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QLabel, QLineEdit,
-                            QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFormLayout, QHBoxLayout,
+                            QLabel, QLineEdit, QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                             QTableWidgetItem, QVBoxLayout, QWidget)
 
 from core.video_browsing import local_modification_times
@@ -241,6 +241,20 @@ class VideoBrowserControls(QWidget):
         self.only_mine.setToolTip('Assignments from the last My Work check. Uncheck to show other local videos.')
         self.only_mine.hide()
         self.only_mine.toggled.connect(self.changed)
+        # The director's titles for batches of my assignments, such as 'Nest maps to finish'.
+        self.assignment_title = QComboBox()
+        self.assignment_title.setToolTip('Show one titled batch of your assigned videos')
+        self.assignment_title.setAccessibleName('Assignment title')
+        self.assignment_title.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.assignment_title.setMinimumContentsLength(10)
+        self.assignment_title.currentIndexChanged.connect(self.changed)
+        self.title_row = QWidget()
+        title_layout = QHBoxLayout(self.title_row)
+        title_layout.setContentsMargins(0, 0, 0, 0)
+        title_layout.addWidget(QLabel('Assignment:'))
+        title_layout.addWidget(self.assignment_title, 1)
+        self.title_row.hide()
+        self.only_mine.toggled.connect(self._update_title_row)
         self.search = QLineEdit(self)
         self.search.setPlaceholderText('Search videos')
         self.search.setClearButtonEnabled(True)
@@ -264,6 +278,7 @@ class VideoBrowserControls(QWidget):
             combo.setMinimumWidth(0)
         if not compact:
             layout.addWidget(self.only_mine)
+            layout.addWidget(self.title_row)
             form.addRow('Experiment / setup:', self.experiment)
             form.addRow('Sort:', self.sort)
             layout.addLayout(form)
@@ -301,14 +316,19 @@ class VideoBrowserControls(QWidget):
         if changed:
             self.schedule()
 
+    def _title_of(self, video):
+        return (self.my_work.get(video) or {}).get('title') or ''
+
     def accepts(self, video):
         selected = self.experiment.currentData()
+        title = self.assignment_title.currentData() if self.only_mine.isChecked() else None
         return ((not self.only_mine.isChecked() or video in self.my_work) and
+                (title is None or self._title_of(video) == title) and
                 (selected is None or self.assignments.get(video, '') == selected))
 
     def matches_search(self, video):
         words = self.search.text().casefold().split()
-        text = (video + ' ' + (self.assignments.get(video) or '')).casefold()
+        text = (video + ' ' + (self.assignments.get(video) or '') + ' ' + self._title_of(video)).casefold()
         return all(word in text for word in words)
 
     def active_filters(self):
@@ -316,6 +336,8 @@ class VideoBrowserControls(QWidget):
         active = []
         if self.only_mine.isChecked():
             active.append('Only my assigned videos')
+            if self.assignment_title.currentData() is not None:
+                active.append('Assignment: ' + self.assignment_title.currentText())
         if self.experiment.currentData() is not None:
             active.append('Experiment / setup: ' + self.experiment.currentText())
         return active
@@ -327,6 +349,23 @@ class VideoBrowserControls(QWidget):
         self.only_mine.setChecked(enabled)
         self.only_mine.setVisible(bool(project))
         self.only_mine.blockSignals(False)
+        titles = sorted({self._title_of(video) for video in self.my_work} - {''}, key=str.casefold)
+        selected = self.assignment_title.currentData()
+        self.assignment_title.blockSignals(True)
+        self.assignment_title.clear()
+        self.assignment_title.addItem('All my assigned videos', None)
+        for title in titles:
+            count = sum(self._title_of(video) == title for video in self.my_work)
+            self.assignment_title.addItem(f'{title} ({count})', title)
+        if titles and any(not self._title_of(video) for video in self.my_work):
+            self.assignment_title.addItem('Untitled', '')
+        self.assignment_title.setCurrentIndex(max(0, self.assignment_title.findData(selected)))
+        self.assignment_title.blockSignals(False)
+        self._update_title_row()
+
+    def _update_title_row(self, *_):
+        self.title_row.setVisible(bool(self.my_work_project) and self.only_mine.isChecked()
+                                  and self.assignment_title.count() > 1)
 
     def key(self, video, default_order=0):
         mode = self.sort.currentData()

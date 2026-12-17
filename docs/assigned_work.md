@@ -28,6 +28,7 @@ or a security role. Use the same updated app version on every computer.
    (a mask task is required), and choose **All
    extracted frames** or **Specific frames**, such as `0,5-10`. Review the list and
    confirm **Assign Work**. Frame ranges must exist in every selected video.
+   **Title** is optional: it names the batch, such as `Nest maps to finish`.
 Assignments are saved immediately; no downloads are started on another computer.
    Changing filters clears hidden checkbox selections. Table edits remain available
    separately through **Save Table Edits**; save or discard them before bulk assigning.
@@ -46,6 +47,25 @@ Publish newly imported videos before assigning them. A completed annotation
 policy is required before assigning or downloading work. Legacy projects need current
 PNG/JSON annotation storage and valid video split metadata. Legacy full-folder
 backups must first be published using deduplicated storage.
+
+### Assignment titles
+
+A title names a batch of assigned work, such as `Nest maps to finish (2021 colonies)`.
+Check the videos and choose **Set Title...** to title their assignments, whoever has
+them; leave the title empty to remove it. **Assign Selected Videos...** also takes an
+optional title (left empty, videos keep the title they have). Titles are at most 120
+characters.
+
+A title is a label, not part of the assignment: setting or changing it keeps each
+assignment's ID, assignee, frames and task. Contributors do not need to download
+again, and unpublished work uploads as before. Reassigning a video keeps its title
+unless you give a new one.
+
+Titles appear in the **Title** column of Assignments (search finds them), in the
+Home list of assigned videos (titled batches first), in **My Assigned Work**, and in
+the annotation sidebar: with **Only my assigned videos** on, **Assignment:** shows
+one titled batch at a time. App builds from before titles (2026-12-05) ignore them
+and keep them when saving unchanged assignments.
 
 ## Select Work by Mask Type
 

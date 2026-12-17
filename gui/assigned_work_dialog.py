@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButto
 from core.contributors import contributor_profile
 from core.project_sync import _read_json
 from core.project_update import PublishedProject
-from core.assigned_work import (accept_submission, assignment_status, catalog,
+from core.assigned_work import (accept_submission, assignment_status, assignment_title, catalog,
     latest_snapshot, my_projects, parse_frames, read_assignments, save_assignments,
     transfer_director, project_members, add_project_member)
 from core.assigned_workspace import (PreparedAssignedDownload, managed_directory, matching_copy, existing_copies,
@@ -62,7 +62,7 @@ class AssignmentManagerDialog(QDialog):
         layout.addWidget(self.summary)
         filters = QHBoxLayout()
         self.search = QLineEdit()
-        self.search.setPlaceholderText('Search videos or contributors')
+        self.search.setPlaceholderText('Search videos, contributors or titles')
         self.filter = QComboBox()
         self.filter.addItems(['All videos', 'Unassigned', 'Assigned', 'Ready for Review'])
         filters.addWidget(self.search, 1)
@@ -104,14 +104,21 @@ class AssignmentManagerDialog(QDialog):
             'Assign them again with a task; the contributor then downloads the new assignment.')
         self.select_taskless.clicked.connect(self.check_taskless)
         self.select_taskless.hide()
+        self.title_selected = QPushButton('Set Title...')
+        self.title_selected.setToolTip(
+            'Give the checked assignments a title that names the batch, such as "Nest maps to finish". '
+            'Whoever has them keeps them, with the same frames and task, and nobody needs to download again.')
+        self.title_selected.setEnabled(False)
+        self.title_selected.clicked.connect(self.set_title)
         bulk.addWidget(self.select_visible)
         bulk.addWidget(self.select_taskless)
         bulk.addWidget(clear)
         bulk.addStretch()
+        bulk.addWidget(self.title_selected)
         bulk.addWidget(self.assign_selected)
         layout.addLayout(bulk)
         self.table = _table(['Video', 'Split', 'Published frames', 'Contributor', 'Assigned frames',
-                             'Submission', 'Masks', 'Annotation work', 'Assigned task',
+                             'Submission', 'Masks', 'Annotation work', 'Assigned task', 'Title',
                              'Experiment / setup', 'Modified (local)'])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         self.table.setColumnWidth(0, 350)
@@ -333,24 +340,28 @@ class AssignmentManagerDialog(QDialog):
         for row, video in enumerate(self.videos):
             entry = self.data['videos'].get(video)
             name = entry['contributor']['name'] if entry else ''
+            title = (entry or {}).get('title') or ''
             status = self.statuses.get(video, ('Unassigned', None))[0]
             mode = self.filter.currentText()
             summary = self.work_summary(video, task)
             for col, value in ((6, summary['mask_text']), (7, summary['work_text']),
                                (8, task_label((entry or {}).get('task'))),
-                               (9, self.available[video].get('experiment') or 'Not assigned')):
+                               (10, self.available[video].get('experiment') or 'Not assigned')):
                 item = QTableWidgetItem(value)
                 item.setToolTip('Published annotations. ' + summary.get('detail', ''))
                 self.table.setItem(row, col, item)
+            item = QTableWidgetItem(title)
+            item.setToolTip(title or 'No title. Check assignments and choose Set Title... to name a batch.')
+            self.table.setItem(row, 9, item)
             modified = ModifiedTableItem(self.video_browser.date_text(video))
             modified.setData(SORT_ROLE, self.video_browser.key(video))
             modified.setToolTip(self.video_browser.tooltip(video) + '\nDates refer to this local project, not the shared backup.')
-            self.table.setItem(row, 10, modified)
+            self.table.setItem(row, 11, modified)
             visibility[video] = (self.video_browser.accepts(video) and
                        self.work_filters.accepts(summary, self.available[video]['split']) and
-                       self.search.text().casefold() in (video + ' ' + name).casefold() and
+                       self.search.text().casefold() in (video + ' ' + name + ' ' + title).casefold() and
                        (mode == 'All videos' or mode == status or mode == 'Assigned' and bool(entry)))
-        self.table.sortItems(10 if self.video_browser.sort.currentData() == 'recent' else 0,
+        self.table.sortItems(11 if self.video_browser.sort.currentData() == 'recent' else 0,
                              Qt.SortOrder.AscendingOrder)
         self.videos = [self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
                        for row in range(self.table.rowCount())]
@@ -365,9 +376,13 @@ class AssignmentManagerDialog(QDialog):
                 and self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
 
     def update_selection(self):
-        count = len(self.checked_videos())
+        checked = self.checked_videos()
+        count = len(checked)
         self.assign_selected.setEnabled(bool(count))
         self.assign_selected.setText(f'Assign Selected Videos ({count})...' if count else 'Assign Selected Videos...')
+        assigned = sum(video in self.data['videos'] for video in checked) if getattr(self, 'data', None) else 0
+        self.title_selected.setEnabled(bool(assigned))
+        self.title_selected.setText(f'Set Title ({assigned})...' if assigned else 'Set Title...')
         missing = len(self.taskless()) if getattr(self, 'data', None) else 0
         self.select_taskless.setVisible(bool(missing))
         self.select_taskless.setText(f'Select Without Task ({missing})')
@@ -412,6 +427,44 @@ class AssignmentManagerDialog(QDialog):
             self.assignments_changed.emit()
         except Exception as exc:
             QMessageBox.warning(self, 'Assignments Not Saved', str(exc))
+
+    def set_title(self):
+        """Title the checked assignments, whoever has them, without changing who has them or what they cover."""
+        videos = [video for video in self.checked_videos() if video in self.data['videos']]
+        if not videos:
+            return
+        try:
+            old = {v: {k: e[k] for k in ('contributor', 'frames')} for v, e in self.data['videos'].items()}
+            if self.choices() != old:
+                raise ValueError('Save or refresh your table edits before setting a title.')
+            current = {self.data['videos'][video].get('title') or '' for video in videos}
+            text, accepted = QInputDialog.getText(
+                self, 'Set Assignment Title',
+                f'Title for {len(videos)} assignment{"s" if len(videos) != 1 else ""} '
+                '(leave empty to remove the title):',
+                QLineEdit.EchoMode.Normal, current.pop() if len(current) == 1 else '')
+            if not accepted:
+                return
+            title = assignment_title(text)
+            people = sorted({self.data['videos'][video]['contributor']['name'] for video in videos}, key=str.casefold)
+            if QMessageBox.question(self, 'Set Assignment Title?',
+                    (f'Title {len(videos)} assignments "{title}"?' if title else
+                     f'Remove the title from {len(videos)} assignments?') +
+                    f'\n\nAssigned to: {", ".join(people)}\n\n'
+                    'Who has each video, its frames and its task stay the same, so nobody needs to download '
+                    'again and unpublished work is not affected.',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+                return
+            choices = {video: dict(choice, title=title) if video in videos else choice
+                       for video, choice in old.items()}
+            SyncProgressDialog('Set Assignment Title', lambda progress, cancelled:
+                save_assignments(self.project, self.configuration, self.contributor,
+                                 choices, self.data['revision']), self).run()
+            self.refresh()
+            self.assignments_changed.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, 'Title Not Saved', str(exc))
 
     def transfer(self):
         try:
@@ -577,10 +630,15 @@ class BulkAssignmentDialog(QDialog):
         self.frames.setPlaceholderText('Example: 0,5-10')
         self.frames.setEnabled(False)
         self.scope.currentIndexChanged.connect(lambda index: self.frames.setEnabled(index == 1))
+        self.title = QLineEdit()
+        self.title.setPlaceholderText('Optional, such as Nest maps to finish')
+        self.title.setToolTip('Names this batch of work in Assignments and in the assignee\'s My Work. '
+                              'Left empty, videos keep any title they already have.')
         form.addRow('Assign to', self.contributor)
         form.addRow('Work on', self.task)
         form.addRow('Frames', self.scope)
         form.addRow('Frame numbers', self.frames)
+        form.addRow('Title', self.title)
         layout.addLayout(form)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Review Assignment...')
@@ -599,11 +657,15 @@ class BulkAssignmentDialog(QDialog):
             if self.task.currentData() is None:
                 raise ValueError('Choose what to work on. Work assigned without a mask task cannot be marked '
                                  'finished, so it is never submitted for review.')
+            title = assignment_title(self.title.text())
             for choice in choices.values():
                 choice['task'] = self.task.currentData()
+                if title:
+                    choice['title'] = title
             details = '\n'.join(f'{v}: {len(c["frames"])} frames' for v, c in choices.items())
             review = TransferConfirmationDialog('Review Assignment',
-                f'Assign to: {actor["name"]}\nWork on: {task_label(self.task.currentData())}\nFrames: {ranges}\n\n{details}\n\n'
+                f'Assign to: {actor["name"]}\nWork on: {task_label(self.task.currentData())}\nFrames: {ranges}\n'
+                f'Title: {title or "(unchanged)"}\n\n{details}\n\n'
                 'Changing an existing assignee, task, or frame range retires that assignment. '
                 'Keep any unpublished work for director review before reassigning.\n\n'
                 'This saves assignments only. The contributor downloads their selected files on their own computer.',
@@ -632,7 +694,7 @@ def assigned_local_path(configuration, project_id, contributor):
 
 
 class AssignedDownloadDialog(QDialog):
-    DOWNLOAD_COLUMN = 4
+    TITLE_COLUMN, DOWNLOAD_COLUMN = 4, 5
 
     def __init__(self, configuration, contributor, parent=None, *, project_id=None):
         super().__init__(parent)
@@ -663,7 +725,7 @@ class AssignedDownloadDialog(QDialog):
             self.local_filter.addItem(label, value)
         filters.addRow('On this computer:', self.local_filter)
         layout.addLayout(filters)
-        self.table = _table(['Video', 'Review status', 'On this computer', 'Assigned frames', 'Download'])
+        self.table = _table(['Video', 'Review status', 'On this computer', 'Assigned frames', 'Title', 'Download'])
         layout.addWidget(self.table)
         selection = QHBoxLayout()
         select_visible = QPushButton('Select Visible')
@@ -722,6 +784,9 @@ class AssignedDownloadDialog(QDialog):
             self.table.setItem(row, 1, QTableWidgetItem('Not checked'))
             self.table.setItem(row, 2, QTableWidgetItem('Not checked'))
             self.table.setItem(row, 3, QTableWidgetItem(str(len(videos[video]['frames']))))
+            title = QTableWidgetItem(videos[video].get('title') or '')
+            title.setToolTip(title.text())
+            self.table.setItem(row, self.TITLE_COLUMN, title)
             check = QTableWidgetItem()
             check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
             check.setCheckState(Qt.CheckState.Unchecked)
