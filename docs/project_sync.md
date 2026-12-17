@@ -224,6 +224,16 @@ exists so the outgoing review can compare contents, then reuse those checksums a
 publication. No persistent checksum cache is trusted
 across application sessions.
 
+A file whose change time alone moved (same size, modification time and inode) is
+read again and accepted if its contents still match the checksum taken for this
+publication. Dropbox does this to every file it finishes uploading: it adds an
+extended attribute, which changes only the change time. Before 2026-12-06, a
+publish started while Dropbox was still uploading newly added files therefore
+failed at its very end with "Project files changed during sync". Any other change,
+including new or removed files and contents rewritten with the old modification
+time, still stops the publication. It is still best to let Dropbox finish
+(`dropbox status` says "Up to date") before publishing a project it holds.
+
 Assigned-work uploads use a narrower routine check: they inherit unchanged
 published references without per-object presence/size checks, while verifying
 uploaded content and refusing known damage. They also reuse stable local
@@ -371,6 +381,27 @@ their location is shown in the completion dialog and saved in sync settings.
 They do not acknowledge, incorporate, or merge the other work. Further publishes
 will continue to warn until you work from an appropriate verified version and
 reconcile the changes. Even an unedited older copy cannot roll back a newer one.
+
+**A director's project after intake and reviews.** Automatic intake and approving
+a review take contributors' work into the director's project without moving its
+recorded starting points, and students upload all the time. Before 2026-12-06 this
+stopped every full publish from a director's project once anyone had uploaded.
+Now, when the published versions have moved on, the publish compares the current
+published version with the version this project last published or updated from.
+Every file that differs between the two must be:
+
+- the same in this project; or
+- the version intake last took in for that video (edited here since or not); or
+- the version approved here in a review of that video (edited here since or not); or
+- for `frames/<video>/video_metadata.json`, the same for each key that changed
+  there, with instance IDs (`max_mask_id`) at least as large here.
+
+Then the publish goes ahead and records the current versions as its new starting
+point. Otherwise it stops before copying anything and names the files: typically
+an upload intake has not taken in yet, or one it skipped because the video was
+also changed here (see **Project > Shared Work Intake...**). Changes that came
+from neither intake nor a review, such as a publication of the same project from
+another computer, still stop the publish.
 
 For example, two computers restore version 5. Computer A publishes version 6.
 Computer B's edits based on version 5 can be preserved as a separate backup, but

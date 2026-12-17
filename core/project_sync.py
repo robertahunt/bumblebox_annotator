@@ -455,6 +455,37 @@ def _inventory(project, include_videos, *, with_identity=False):
     return files
 
 
+def _same_files(project, expected, actual, checksums):
+    """Whether two identity inventories (``_inventory(..., with_identity=True)``) hold the same contents.
+
+    A change of ctime alone (same size, modification time, device and inode) is accepted when the file
+    still has its recorded checksum. Dropbox sets an extended attribute on each file it finishes
+    uploading, which changes only the ctime: without this, a publish started while Dropbox was still
+    uploading newly added files failed at its very end (2026-12-06). Any other change, an added or
+    removed file, or a file without a checksum, still counts as changed.
+    """
+    if expected == actual:
+        return True
+    if expected.keys() != actual.keys():
+        return False
+    for name, record in actual.items():
+        old = expected[name]
+        if record == old:
+            continue
+        if len(record) != 5 or len(old) != 5 or record[:2] != old[:2] or record[3:] != old[3:]:
+            return False
+        digest = checksums.get(name)
+        if digest is None or _digest(project / name) != digest:
+            return False
+    return True
+
+
+def _unchanged_since(project, inventory, include_videos, files):
+    """Whether the project still holds the files of `inventory`, whose checksums are in `files`."""
+    return _same_files(project, inventory, _inventory(project, include_videos, with_identity=True),
+                       {name: record['sha256'] for name, record in files.items()})
+
+
 def _digest(path):
     digest = hashlib.sha256()
     with path.open('rb') as handle:
@@ -512,8 +543,16 @@ def publication_estimate_matches(estimate, project, configuration, contributor, 
             estimate.get('options') != _publication_options(configuration) or
             estimate.get('contributor_id') != contributor.get('id')):
         return False
-    return not check_files or estimate.get('source_inventory') == _inventory(
-        Path(project).resolve(), configuration.get('include_videos', True), with_identity=True)
+    if not check_files:
+        return True
+    project = Path(project).resolve()
+    expected = estimate.get('source_inventory')
+    actual = _inventory(project, configuration.get('include_videos', True), with_identity=True)
+    if not isinstance(expected, dict):
+        return False
+    # JSON round trips turn the inventory's tuples into lists.
+    expected = {name: tuple(record) for name, record in expected.items()}
+    return _same_files(project, expected, actual, estimate.get('source_checksums') or {})
 
 
 def publication_estimate(project, configuration, contributor, progress=None, cancelled=None):
@@ -557,7 +596,8 @@ def publication_estimate(project, configuration, contributor, progress=None, can
             seen.add(digest)
     if cancelled and cancelled():
         raise InterruptedError('Publication preview cancelled.')
-    if inventory != _inventory(project, configuration.get('include_videos', True), with_identity=True):
+    if not _same_files(project, inventory, _inventory(project, configuration.get('include_videos', True),
+                                                      with_identity=True), checksums):
         raise ValueError('Project files changed during the estimate. Estimate transfer size again.')
     review = publication_changes(inventory, checksums, baseline, configuration.get('include_videos', True))
     label = _folder_label(project.name, 'project')
@@ -636,9 +676,9 @@ def _sync_revision(project, configuration, contributor, home, progress, cancelle
             identity_name = 'annotations/' + PROJECT_MARKER
             if identity_name not in expected_inventory:
                 expected_inventory[identity_name] = inventory[identity_name]
-            if inventory != expected_inventory:
-                raise ValueError('Project files changed after the preview. Estimate transfer size again.')
             checksums = estimate.get('source_checksums', {})
+            if not _same_files(project, expected_inventory, inventory, checksums):
+                raise ValueError('Project files changed after the preview. Estimate transfer size again.')
         previous = {}
         previous_project = None
         previous_manifest = None
@@ -656,8 +696,11 @@ def _sync_revision(project, configuration, contributor, home, progress, cancelle
                 raise ValueError('The destination belongs to a different project or contributor.')
             previous = manifest['files']
             previous_project = revision if manifest.get('format') == 3 else _safe_child(revision, 'project')
-        if not separate_backup and (known is not None or not previous):
-            _require_current_heads(heads, base_heads)
+        if not separate_backup and (known is not None or not previous) and heads != base_heads:
+            # Work taken in by intake or a review moves no recorded starting point: check its content instead.
+            from core.sync_ancestry import settled_heads
+            progress('Checking that work published since the last full publish is in this project')
+            base_heads = settled_heads(project, configuration, heads, base_heads)
         if estimate is not None and 'review' in estimate:
             reviewed = estimate['review']['baseline']
             reviewed_reference = (reviewed['revision'], reviewed['manifest_sha256']) if reviewed else None
@@ -698,7 +741,7 @@ def _sync_revision(project, configuration, contributor, home, progress, cancelle
         if (not changed and files == previous and not separate_backup and
                 (previous_manifest or {}).get('annotation_work', {}).get('version') == 1 and
                 bool(previous_manifest and previous_manifest.get('format') == 3) == compact):
-            if inventory != _inventory(project, include_videos, with_identity=True):
+            if not _unchanged_since(project, inventory, include_videos, files):
                 raise ValueError('Project files changed during sync. Save and try again.')
             return _publication_result(project, project_id, configuration['root_id'], heads,
                                        previous_project, 0, True, False)
@@ -760,7 +803,7 @@ def _sync_revision(project, configuration, contributor, home, progress, cancelle
         progress('Summarizing annotation work by mask type')
         annotation_work = build_index(files, lambda name: project / name,
             previous=(previous_manifest or {}).get('annotation_work'), cancelled=cancelled)
-        if inventory != _inventory(project, include_videos, with_identity=True):
+        if not _unchanged_since(project, inventory, include_videos, files):
             raise ValueError('Project files changed during sync. Save and try again.')
         if cancelled():
             raise InterruptedError('Sync cancelled. No new revision was published.')
