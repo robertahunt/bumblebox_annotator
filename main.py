@@ -19,6 +19,12 @@ from core.gpu import limit_apple_gpu_memory
 
 limit_apple_gpu_memory()  # also before PyTorch is imported
 
+# Background threads (saving, uploading assigned work, sidebar summaries) share Python's interpreter
+# lock with the window. By default a busy thread keeps it for 5 ms at a time, and handling one mouse
+# move takes it several times. With an upload running, drawing went from 1 ms a mouse move to as much
+# as 79 ms; at 0.5 ms the worst was 20 ms (measured 2026-12-17 on a 4056 x 3040 frame).
+sys.setswitchinterval(0.0005)
+
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QIcon
