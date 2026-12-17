@@ -7,11 +7,12 @@ import unittest
 from unittest.mock import patch
 
 from core.annotation import AnnotationManager
-from core.assigned_work import (AssignedUploadCache, latest_snapshot, publish_work,
+from core.assigned_work import (AssignedUploadCache, LocalFilesChanged, latest_snapshot, publish_work,
                                read_assignments, save_assignments)
 from core.backup_integrity import check_backup_integrity
 from core.project_delta import file_record
 from core.project_sync import _inventory, _read_json, _write_json, snapshot_file
+from core.project_update import ManifestCache, PublishedProject
 from scripts import test_assigned_work as fixtures
 
 
@@ -293,6 +294,86 @@ class AssignedUploadTests(unittest.TestCase):
                 _write_json(snapshot['manifest_path'], manifest)
                 with self.assertRaisesRegex(ValueError, 'Unsupported file'):
                     self.view().snapshot(snapshot['reference'])
+
+    # ----- published file lists are read once per session, and written in one piece (2026-12-17) -----
+    def edit(self, local, pixel):
+        manager = AnnotationManager()
+        manager.contributor_session = self.alex
+        annotations = manager.load_frame_annotations(local, 'alpha', 0)
+        annotations[0]['mask'][pixel] = 255
+        manager.save_frame_annotations(local, 'alpha', 0, annotations)
+
+    def test_no_published_file_list_is_read_and_checked_twice_in_a_session(self):
+        local = self.download()
+        checked, real = [], PublishedProject._check_manifest
+
+        def check(view, manifest, contributor, path):
+            checked.append(Path(path).name)
+            return real(view, manifest, contributor, path)
+
+        with patch.object(PublishedProject, '_check_manifest', check):
+            for pixel in ((0, 1), (0, 2), (0, 3)):
+                self.edit(local, pixel)
+                self.assertGreater(self.publish(local)['copied_files'], 0)
+        # The director's version, then each of this copy's own versions as the next upload builds on it.
+        self.assertEqual(len(checked), 3)
+        self.assertEqual(len(set(checked)), 3)
+
+    def test_a_stored_file_list_changed_after_it_was_read_still_stops_the_upload(self):
+        local = self.download()
+        self.edit(local, (0, 1))
+        first = self.publish(local)
+        self.edit(local, (0, 2))
+        # An upload reads the first version's list, then is stopped by a save: the list stays in memory.
+        with patch('core.annotation_work.build_index', side_effect=LocalFilesChanged('saved meanwhile')):
+            with self.assertRaises(LocalFilesChanged):
+                self.publish(local)
+        stored = Path(first['path']) / 'manifest.json'
+        stat, data = stored.stat(), stored.read_bytes()
+        digest = _read_json(stored)['files']['annotations/project.json']['sha256']
+        other = ('0' if digest[0] != '0' else '1') + digest[1:]
+        stored.chmod(0o644)
+        stored.write_bytes(data.replace(digest.encode(), other.encode(), 1))  # same size
+        os.utime(stored, ns=(stat.st_atime_ns, stat.st_mtime_ns))            # same modification time
+        self.assertEqual(stored.stat().st_size, stat.st_size)
+        heads = latest_snapshot(self.view())[1]
+        with self.assertRaisesRegex(ValueError, 'published manifest changed'):
+            self.publish(local)
+        self.assertEqual(latest_snapshot(PublishedProject(self.source, self.configuration, ManifestCache()))[1], heads)
+
+    def test_a_kept_file_list_is_whole_however_it_was_first_asked_for(self):
+        kept = ManifestCache()
+        view = PublishedProject(self.source, self.configuration, manifests=kept)
+        reference = next(iter(view.heads().items()))  # reads it for its summary only
+        summary = view.snapshot(reference, metadata_only=True)
+        self.assertNotIn('files', summary['manifest'])
+        again = PublishedProject(self.source, self.configuration, manifests=kept)
+        with patch.object(PublishedProject, '_check_manifest', side_effect=AssertionError('read again')):
+            whole = again.snapshot(reference)
+        plain = PublishedProject(self.source, self.configuration).snapshot(reference)
+        for key in ('manifest', 'manifest_hash', 'parents'):
+            self.assertEqual(whole[key], plain[key])
+        self.assertIn('annotations/project.json', whole['manifest']['files'])
+
+    def test_only_the_few_most_recently_used_file_lists_are_kept(self):
+        kept = ManifestCache(limit=2)
+        for name in 'abc':
+            kept.put(name, name.upper())
+        self.assertIsNone(kept.get('a'))
+        self.assertEqual(kept.get('b'), 'B')
+        kept.put('d', 'D')  # 'b' was used more recently than 'c'
+        self.assertIsNone(kept.get('c'))
+        self.assertEqual((kept.get('b'), kept.get('d')), ('B', 'D'))
+
+    def test_the_new_version_s_file_list_is_written_on_one_line_and_reads_back(self):
+        local = self.download()
+        self.edit(local, (0, 1))
+        result = self.publish(local)
+        stored = Path(result['path']) / 'manifest.json'
+        self.assertNotIn(b'\n', stored.read_bytes())
+        snapshot, _ = latest_snapshot(self.view())
+        self.assertEqual(snapshot['manifest_path'], stored)
+        self.assertEqual(snapshot['manifest'], _read_json(stored))
 
 
 if __name__ == '__main__':

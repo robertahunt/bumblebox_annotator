@@ -271,10 +271,10 @@ class AssignedWorkTests(unittest.TestCase):
         local = self.download()
         self.change(local)
         write = _write_json
-        def fail_receipt(path, data):
+        def fail_receipt(path, data, **options):
             if Path(path).name == WORK_STATE and 'pending_publication' not in data:
                 raise OSError('local receipt temporarily unavailable')
-            return write(path, data)
+            return write(path, data, **options)
         with patch('core.assigned_work._write_json', side_effect=fail_receipt):
             result = publish_work(local, self.configuration, self.alex, ready=['alpha'])
         self.assertIn('warning', result)
@@ -325,10 +325,10 @@ class AssignedWorkTests(unittest.TestCase):
     def test_interrupted_latest_pointer_can_retry_without_losing_changes(self):
         local = self.download()
         self.change(local)
-        def disconnect(path, data):
+        def disconnect(path, data, **options):
             if Path(path).name == 'latest.json':
                 raise OSError('network disconnected')
-            return _write_json(path, data)
+            return _write_json(path, data, **options)
         heads = self.view().heads()
         with patch('core.assigned_work._write_json', side_effect=disconnect):
             with self.assertRaisesRegex(OSError, 'disconnected'):

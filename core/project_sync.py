@@ -36,7 +36,13 @@ def _read_json(path):
         return json.load(handle)
 
 
-def _write_json(path, value, *, mode=None):
+def _write_json(path, value, *, mode=None, compact=False):
+    """Write JSON to a temporary file beside `path`, flush it to disk, then put it in place.
+
+    compact: on one line, written in one piece. For large values, such as a version's list of every
+    project file: Python writes indented JSON with its slow encoder, in thousands of small writes
+    (about 0.3 s and 900 writes for a 29,000-file list, against 0.03 s and one write).
+    """
     path = Path(path)
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix='.tmp-',
                                      delete=False) as handle:
@@ -44,7 +50,10 @@ def _write_json(path, value, *, mode=None):
         try:
             if mode is not None:
                 os.fchmod(handle.fileno(), mode)
-            json.dump(value, handle, indent=2)
+            if compact:
+                handle.write(json.dumps(value))
+            else:
+                json.dump(value, handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
         except BaseException:

@@ -1,11 +1,14 @@
 """Explicit, previewed fast-forward updates of local projects. No annotation merge."""
 
+from collections import OrderedDict
 from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import threading
 
 from core.annotation_policy import category_policies, policy_text
 from core.categories import category_label
@@ -46,10 +49,46 @@ def _reference(contributor, revision):
     return contributor, revision
 
 
+class ManifestCache:
+    """Checked file lists (manifests) of published versions, kept from one operation to the next.
+
+    A published version never changes, but its manifest is a multi-megabyte file on the shared drive
+    with an entry for every file of the project (29,000 for 2026_CV4E). Reading and checking it is
+    most of the work of a small upload, and each upload of an assigned copy needs the same one or two.
+    A PublishedProject given one of these reads each manifest once per session instead of once per
+    operation.
+
+    An entry is found again by the manifest's path, size and modification time. Whoever relies on a
+    version's contents for publishing still compares the stored file with its recorded checksum
+    before publishing (core.assigned_work.publish_work does). Entries are shared: treat them as
+    read-only. Only the most recently used few are kept, since each holds the whole file list.
+    """
+
+    def __init__(self, limit=3):
+        self.limit = limit
+        self._entries = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+            return entry
+
+    def put(self, key, entry):
+        with self._lock:
+            self._entries[key] = entry
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.limit:
+                self._entries.popitem(last=False)
+
+
 class PublishedProject:
     """Read-only view; selecting updates never creates/migrates remote folders."""
 
-    def __init__(self, project, configuration):
+    def __init__(self, project, configuration, manifests=None):
+        self.manifests = manifests  # an optional ManifestCache shared between operations
         self.project = Path(project).resolve()
         require_working_project(self.project)
         self.configuration = dict(configuration)
@@ -65,6 +104,7 @@ class PublishedProject:
     @classmethod
     def from_archive(cls, configuration, project_id):
         view = cls.__new__(cls)
+        view.manifests = None
         view.project = None
         view.configuration = dict(configuration)
         view.root = check_destination(configuration['root'], configuration['root_id'])
@@ -83,10 +123,34 @@ class PublishedProject:
         home = _identity_folder(self.contributors, contributor, 'contributor')
         path = _safe_child(home, Path('revisions') / revision)
         manifest_path = _safe_child(path, 'manifest.json')
-        fingerprint = _digest(manifest_path)
-        manifest = _read_json(manifest_path)
-        if _digest(manifest_path) != fingerprint:
-            raise ValueError('A published manifest changed while reading it. Preview again.')
+        shared_key = None
+        if self.manifests is not None:
+            stat = manifest_path.stat()
+            shared_key = (str(manifest_path), stat.st_size, stat.st_mtime_ns)
+        loaded = self.manifests.get(shared_key) if shared_key else None
+        if loaded is None:
+            # Read once: the checksum is of exactly the bytes that are parsed.
+            data = manifest_path.read_bytes()
+            fingerprint = hashlib.sha256(data).hexdigest()
+            manifest = json.loads(data)
+            del data
+            self._check_manifest(manifest, contributor, path)
+            parents = dict(_reference(k, v) for k, v in manifest.get('base_heads', {}).items())
+            if shared_key:
+                self.manifests.put(shared_key, (fingerprint, manifest, parents))
+        else:
+            fingerprint, manifest, parents = loaded
+            parents = dict(parents)
+        if metadata_only:
+            # A copy without the file list: a shared manifest is never changed in place.
+            manifest = {key: value for key, value in manifest.items() if key not in ('files', 'annotation_work')}
+        result = {'reference': reference, 'path': path / 'project', 'manifest_path': manifest_path,
+                  'manifest_hash': fingerprint, 'manifest': manifest, 'parents': parents}
+        self.cache[cache_key] = result
+        return result
+
+    def _check_manifest(self, manifest, contributor, path):
+        """Refuse a manifest that is not this project's, or that names anything outside a project."""
         if (manifest.get('format') not in (1, 2, 3) or manifest['project_id'] != self.project_id
                 or manifest['contributor']['id'] != contributor
                 or (manifest.get('format') == 3 and manifest.get('storage') != 'objects-v1')
@@ -113,14 +177,6 @@ class PublishedProject:
                 _safe_child(path / 'project', relative)
             if relative.parts[0] == 'input_data' and not manifest.get('include_videos', True):
                 raise ValueError('Partial backup unexpectedly includes original videos.')
-        parents = dict(_reference(k, v) for k, v in manifest.get('base_heads', {}).items())
-        if metadata_only:
-            del manifest['files']
-            manifest.pop('annotation_work', None)
-        result = {'reference': reference, 'path': path / 'project', 'manifest_path': manifest_path,
-                  'manifest_hash': fingerprint, 'manifest': manifest, 'parents': parents}
-        self.cache[cache_key] = result
-        return result
 
     def heads(self, *, validate_snapshots=True):
         check_destination(self.root, self.configuration['root_id'])

@@ -24,7 +24,7 @@ from core.project_sync import (
     _clone_or_copy, _sync_location, object_path, snapshot_file,
     require_no_update, require_working_project,
 )
-from core.project_update import PublishedProject, _base_snapshot
+from core.project_update import ManifestCache, PublishedProject, _base_snapshot
 
 ASSIGNMENTS = 'assignments.json'
 ANNOTATION_KINDS = ('json', 'png', 'bbox', 'work')
@@ -916,12 +916,17 @@ class LocalFilesChanged(ValueError):
 
 
 class AssignedUploadCache:
-    """Session-only checksums for one working copy, never a saved sync baseline."""
+    """Session-only checksums for one working copy, never a saved sync baseline.
+
+    Also keeps the published file lists the uploads have read (`manifests`), so that the second and
+    later uploads of a session do not read and check the same multi-megabyte lists again.
+    """
 
     def __init__(self):
         self.scope = None
         self.inventory = {}
         self.records = {}
+        self.manifests = ManifestCache()
 
     def read(self, project, state, inventory, progress, cancelled):
         scope = (str(project), state['workspace_id'], state['contributor']['id'])
@@ -974,7 +979,7 @@ def publish_work(project, configuration, contributor, ready=(), progress=None, c
     if not set(ready) <= assignments.keys():
         raise ValueError('Only assigned videos can be submitted for review.')
     with _sync_location(project, configuration, contributor) as home:
-        view = PublishedProject(project, configuration)
+        view = PublishedProject(project, configuration, manifests=getattr(checksum_cache, 'manifests', None))
         state = _recover_receipt(project, state, view)
         data = read_assignments(view)
         _check_owned(data, assignments, contributor)
@@ -1089,9 +1094,12 @@ def publish_work(project, configuration, contributor, ready=(), progress=None, c
         if inventory != _inventory(project, True, with_identity=True):
             raise LocalFilesChanged('Local files changed while publishing. Save and retry.')
         _check_owned(read_assignments(view), assignments, contributor)
-        if (_digest(current['manifest_path']) != current['manifest_hash'] or
-                _digest(base['manifest_path']) != base['manifest_hash']):
-            raise ValueError('A published manifest changed during upload. No latest pointer was changed.')
+        # The stored manifests this version is built on must still be what was read, whether that was
+        # just now or earlier in the session (ManifestCache). Usually both are the same file.
+        for manifest_path, expected in {current['manifest_path']: current['manifest_hash'],
+                                        base['manifest_path']: base['manifest_hash']}.items():
+            if _digest(manifest_path) != expected:
+                raise ValueError('A published manifest changed during upload. No latest pointer was changed.')
         if view.heads() != heads or cancelled():
             raise InterruptedError('Publishing stopped before completion. Local work remains saved.')
         revision = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid4().hex[:8]
@@ -1129,7 +1137,7 @@ def publish_work(project, configuration, contributor, ready=(), progress=None, c
                             assigned_work={'workspace_id': state['workspace_id'],
                                            'assignments': {v: a['id'] for v, a in assignments.items()}, 'ready': ready,
                                            'ready_revisions': {v: previous_revisions.get(v, revision) for v in ready}})
-            _write_json(stage / 'manifest.json', manifest)
+            _write_json(stage / 'manifest.json', manifest, compact=True)
             # Persist a recovery receipt before advancing the shared latest pointer.
             # A disconnect after publication must not turn a safe retry into a conflict.
             receipt = {'base_reference': [contributor['id'], revision], 'local_files': local,
