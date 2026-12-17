@@ -29,6 +29,25 @@ def serialized_save(method):
     return save
 
 
+def _same_text_on_disk(path, text):
+    """Whether the file at `path` already holds exactly `text`."""
+    try:
+        return Path(path).read_text() == text
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _same_image_on_disk(path, array):
+    """Whether the image file at `path` already holds exactly `array` (shape, type and every value)."""
+    import cv2
+    path = Path(path)
+    if not path.is_file():
+        return False
+    stored = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    return (stored is not None and stored.shape == array.shape and stored.dtype == array.dtype
+            and np.array_equal(stored, array))
+
+
 def video_wide_save(method):
     """A save that writes a video's shared files: counted, so a copy read earlier is known to be old."""
     @wraps(method)
@@ -437,29 +456,6 @@ class AnnotationManager:
                 ann_meta['mask_coco_rle'] = encode_mask(ann['mask'])
                 json_data.append(ann_meta)
             
-            # Save combined mask as PNG (atomic write)
-            png_file = png_dir / f'frame_{frame_idx:06d}.png'
-            
-            # Write to temp file first, then rename (atomic on POSIX)
-            temp_png = tempfile.NamedTemporaryFile(
-                mode='wb', 
-                delete=False, 
-                dir=png_dir, 
-                prefix=f'.tmp_frame_{frame_idx:06d}_',
-                suffix='.png'
-            )
-            temp_png_path = temp_png.name
-            temp_png.close()
-            
-            try:
-                cv2.imwrite(temp_png_path, combined_mask)
-                os.replace(temp_png_path, png_file)  # Atomic on POSIX
-            except Exception as e:
-                # Clean up temp file on error
-                if os.path.exists(temp_png_path):
-                    os.unlink(temp_png_path)
-                raise e
-        
         # Sanitize JSON data (convert numpy types, handle NaN/Inf)
         try:
             json_data_sanitized = sanitize_for_json(json_data)
@@ -477,9 +473,43 @@ class AnnotationManager:
                         sanitized_ann[k] = None
                 json_data_sanitized.append(sanitized_ann)
         
-        # Save metadata as JSON (atomic write with explicit flush)
+        # A file is written only if what it would hold differs from what it holds now, so that saving a
+        # frame again without changes leaves its files alone (no rewrite, nothing new to upload). The
+        # metadata records every mask exactly (mask_coco_rle), so when it is unchanged the mask image
+        # can only be unchanged too; the image is still compared, in case the two files on disk do
+        # not belong together.
         json_file = json_dir / f'frame_{frame_idx:06d}.json'
-        
+        json_text = json.dumps(json_data_sanitized, indent=2)
+        json_unchanged = _same_text_on_disk(json_file, json_text)
+
+        if annotations:
+            # Save combined mask as PNG (atomic write)
+            png_file = png_dir / f'frame_{frame_idx:06d}.png'
+            if not (json_unchanged and _same_image_on_disk(png_file, combined_mask)):
+                # Write to temp file first, then rename (atomic on POSIX)
+                temp_png = tempfile.NamedTemporaryFile(
+                    mode='wb',
+                    delete=False,
+                    dir=png_dir,
+                    prefix=f'.tmp_frame_{frame_idx:06d}_',
+                    suffix='.png'
+                )
+                temp_png_path = temp_png.name
+                temp_png.close()
+
+                try:
+                    cv2.imwrite(temp_png_path, combined_mask)
+                    os.replace(temp_png_path, png_file)  # Atomic on POSIX
+                except Exception as e:
+                    # Clean up temp file on error
+                    if os.path.exists(temp_png_path):
+                        os.unlink(temp_png_path)
+                    raise e
+
+        if json_unchanged:
+            return
+
+        # Save metadata as JSON (atomic write with explicit flush)
         # Write to temp file first, then rename (atomic on POSIX)
         temp_json = tempfile.NamedTemporaryFile(
             mode='w', 
@@ -491,7 +521,7 @@ class AnnotationManager:
         temp_json_path = temp_json.name
         
         try:
-            json.dump(json_data_sanitized, temp_json, indent=2)
+            temp_json.write(json_text)
             temp_json.flush()  # Ensure data is written
             os.fsync(temp_json.fileno())  # Force write to disk
             temp_json.close()
@@ -773,6 +803,10 @@ class AnnotationManager:
                         sanitized_ann[k] = None
                 bbox_data_sanitized.append(sanitized_ann)
         
+        bbox_text = json.dumps(bbox_data_sanitized, indent=2)
+        if _same_text_on_disk(bbox_file, bbox_text):
+            return  # nothing to change: the file is left as it is
+
         # Write to temp file first, then rename (atomic on POSIX)
         temp_bbox = tempfile.NamedTemporaryFile(
             mode='w',
@@ -784,7 +818,7 @@ class AnnotationManager:
         temp_bbox_path = temp_bbox.name
         
         try:
-            json.dump(bbox_data_sanitized, temp_bbox, indent=2)
+            temp_bbox.write(bbox_text)
             temp_bbox.flush()
             os.fsync(temp_bbox.fileno())
             temp_bbox.close()
@@ -1219,7 +1253,6 @@ class AnnotationManager:
         return output_path
 
     @serialized_save
-    @video_wide_save
     def save_video_annotations(self, project_path, video_id, annotations,
                                contributor=_ACTIVE_CONTRIBUTOR):
         """Save video-level annotations (chamber, hive, pollen and, where shared, brood).
@@ -1261,6 +1294,16 @@ class AnnotationManager:
 
         json_data = []
 
+        # A shared file is written only if what it would hold differs from what it holds now: a bee
+        # edit then leaves the hive and pollen files alone. video_wide_saves goes up only around real
+        # writes, so a copy of the shared annotations read earlier stays known-good otherwise.
+        wrote = []
+
+        def about_to_write():
+            if not wrote:
+                self.video_wide_saves += 1
+                wrote.append(True)
+
         mask_annotations = [ann for ann in annotations
                             if 'mask' in ann and not ann.get('bbox_only', False)]
         bbox_only_annotations = [ann for ann in annotations
@@ -1286,19 +1329,22 @@ class AnnotationManager:
                     ann_meta = {k: v for k, v in ann.items() if k not in ['mask', 'mask_rle']}
                     json_data.append(ann_meta)
 
-                tmp = tempfile.NamedTemporaryFile(mode='wb', delete=False, dir=png_dir,
-                                                  prefix=f'.tmp_video_ann_{category}_', suffix='.png')
-                tmp.close()
-                try:
-                    cv2.imwrite(tmp.name, cat_mask)
-                    os.replace(tmp.name, png_file)
-                except Exception as e:
-                    if os.path.exists(tmp.name):
-                        os.unlink(tmp.name)
-                    raise e
+                if not _same_image_on_disk(png_file, cat_mask):
+                    about_to_write()
+                    tmp = tempfile.NamedTemporaryFile(mode='wb', delete=False, dir=png_dir,
+                                                      prefix=f'.tmp_video_ann_{category}_', suffix='.png')
+                    tmp.close()
+                    try:
+                        cv2.imwrite(tmp.name, cat_mask)
+                        os.replace(tmp.name, png_file)
+                    except Exception as e:
+                        if os.path.exists(tmp.name):
+                            os.unlink(tmp.name)
+                        raise e
             else:
                 # No annotations for this category — delete stale PNG
                 if png_file.exists():
+                    about_to_write()
                     png_file.unlink()
 
         # Add bbox-only annotations to metadata
@@ -1332,20 +1378,25 @@ class AnnotationManager:
             'metadata': existing_metadata
         }
 
-        tmp = tempfile.NamedTemporaryFile(mode='w', delete=False, dir=json_dir,
-                                          prefix='.tmp_video_ann_', suffix='.json')
-        tmp_path = tmp.name
-        try:
-            json.dump(video_data, tmp, indent=2)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            tmp.close()
-            os.replace(tmp_path, json_file)
-        except Exception as e:
-            tmp.close()
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise e
+        video_text = json.dumps(video_data, indent=2)
+        if not _same_text_on_disk(json_file, video_text):
+            about_to_write()
+            tmp = tempfile.NamedTemporaryFile(mode='w', delete=False, dir=json_dir,
+                                              prefix='.tmp_video_ann_', suffix='.json')
+            tmp_path = tmp.name
+            try:
+                tmp.write(video_text)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp.close()
+                os.replace(tmp_path, json_file)
+            except Exception as e:
+                tmp.close()
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+                raise e
+        if wrote:
+            self.video_wide_saves += 1
 
         if session:
             self.attributor.committed(attribution_key, annotations)

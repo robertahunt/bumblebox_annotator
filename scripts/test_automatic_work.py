@@ -177,17 +177,41 @@ class AutomaticWorkTests(unittest.TestCase):
         from core import annotation_work
         real = annotation_work.build_index
 
-        def save_then_summarize(*args, **kwargs):
-            self.change(local, index=0)  # the app saves the frame again, late in the upload
+        def edit_then_summarize(*args, **kwargs):
+            # The app saves a further edit to the frame, late in the upload.
+            manager = self.manager_for(local)
+            annotations = manager.load_frame_annotations(local, 'alpha', 0)
+            annotations[0]['mask'][2, 2] = 255
+            manager.save_frame_annotations(local, 'alpha', 0, annotations)
             return real(*args, **kwargs)
 
-        with patch('core.annotation_work.build_index', side_effect=save_then_summarize):
+        with patch('core.annotation_work.build_index', side_effect=edit_then_summarize):
             with self.assertRaises(LocalFilesChanged):
                 publish_work(local, self.configuration, self.alex, auto_ready=True)
         self.assertEqual(latest_snapshot(self.view())[1], before)  # no new shared version
         # Still an ordinary upload afterwards, with both saves in it.
         result = publish_work(local, self.configuration, self.alex, auto_ready=True)
         self.assertNotIn('unchanged', result)
+        self.assertNotEqual(latest_snapshot(self.view())[1], before)
+
+    def test_saving_again_without_changes_during_an_upload_does_not_stop_it(self):
+        """A save that has nothing new leaves its files alone, so the upload's files are still the same."""
+        local = self.download()
+        self.change(local)
+        before = latest_snapshot(self.view())[1]
+        from core import annotation_work
+        real = annotation_work.build_index
+
+        def save_again_then_summarize(*args, **kwargs):
+            manager = self.manager_for(local)
+            manager.save_frame_annotations(local, 'alpha', 0, manager.load_frame_annotations(local, 'alpha', 0))
+            shared, _ = manager.load_video_annotations(local, 'alpha')
+            manager.save_video_annotations(local, 'alpha', shared)
+            return real(*args, **kwargs)
+
+        with patch('core.annotation_work.build_index', side_effect=save_again_then_summarize):
+            result = publish_work(local, self.configuration, self.alex, auto_ready=True)
+        self.assertGreater(result['copied_files'], 0)
         self.assertNotEqual(latest_snapshot(self.view())[1], before)
 
     def test_a_file_saved_again_between_reading_and_copying_is_a_local_change_not_a_damaged_copy(self):
