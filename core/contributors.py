@@ -9,6 +9,8 @@ from uuid import UUID, uuid4
 
 import numpy as np
 
+from core.coco_masks import mask_box
+
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
@@ -46,9 +48,18 @@ def annotation_digest(annotation):
     mask = annotation.get('mask')
     digest = hashlib.sha256()
     if mask is not None:
-        binary = np.asarray(mask) > 0
-        content['shape'] = list(binary.shape)
-        digest.update(np.packbits(binary).tobytes())
+        # The frame's size, the box around the mask and the pixels inside the box say everything
+        # the whole array does. Packing and hashing the whole frame took 2 ms per instance, twice
+        # per instance per save. (Digests live only in memory, so changing what goes in is safe.)
+        mask = np.asarray(mask)
+        content['shape'] = list(mask.shape)
+        box = mask_box(mask) if mask.ndim == 2 else None
+        if mask.ndim != 2:
+            digest.update(np.packbits(mask > 0).tobytes())
+        elif box is not None:
+            x, y, width, height = box
+            content['box'] = list(box)
+            digest.update(np.packbits(mask[y:y + height, x:x + width] > 0).tobytes())
     else:
         content['bbox'] = [float(value) for value in annotation.get('bbox', [])]
     def json_value(value):

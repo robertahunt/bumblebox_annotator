@@ -21,7 +21,8 @@ from pathlib import Path
 import cv2
 import time
 from core.mask_editing import enclosed_mask_region
-from core.mask_geometry import MaskGeometry, MaskGeometryCache, measure_mask, write_mask_into
+from core.mask_geometry import (WHOLE_ARRAY, MaskGeometry, MaskGeometryCache, measure_mask,
+                                write_mask_into)
 from core.instance_colors import contrasting_instance_colors, random_vivid_color, vivid_color
 from gui.keypoint_layer import KeypointLayer
 from gui.magnifier import CursorViews
@@ -4353,12 +4354,15 @@ class ImageCanvas(QGraphicsView):
         """Backward-compatible alias for the unified instance visibility switch."""
         self.set_instance_visible(instance_id, category, visible, rebuild=rebuild)
             
-    def set_annotations(self, annotations, mask_colors=None):
+    def set_annotations(self, annotations, mask_colors=None, mask_boxes=None):
         """Load annotations for current frame
         
         Args:
             annotations: List of annotation dictionaries (all types: bee, chamber, hive)
             mask_colors: Optional dict mapping mask_id to (r,g,b) color tuple
+            mask_boxes: Optional {id(mask array): (x, y, width, height)} for masks whose box the
+                caller knows for certain (it has just decoded them and nothing has touched them
+                since); the others are scanned for theirs.
         """
         # Commit any pending edits first
         if self.editing_instance_id > 0:
@@ -4444,6 +4448,9 @@ class ImageCanvas(QGraphicsView):
         for _category, attr in MASK_ATTRIBUTES:
             setattr(self, attr, None)
 
+        # Where each instance is written, so that the ID arrays need not be scanned for them after
+        written = {}  # {category: {instance ID: (x, y, width, height), or None if not known}}
+
         # Build separate masks from annotations
         for ann in annotations:
             # Get instance ID
@@ -4488,13 +4495,30 @@ class ImageCanvas(QGraphicsView):
                 self.annotation_metadata[mask_id] = metadata
                 
                 # Add to the appropriate mask array
-                write_mask_into(mask_array, mask, mask_id)
+                box = write_mask_into(mask_array, mask, mask_id,
+                                      box=mask_boxes.get(id(mask)) if mask_boxes else None)
+                if box is not None:
+                    places = written.setdefault(category, {})
+                    if box == WHOLE_ARRAY or places.get(mask_id, box) is None:
+                        places[mask_id] = None
+                    elif mask_id in places:  # the same ID twice: it may be in either place
+                        x, y = min(box[0], places[mask_id][0]), min(box[1], places[mask_id][1])
+                        right = max(box[0] + box[2], places[mask_id][0] + places[mask_id][2])
+                        bottom = max(box[1] + box[3], places[mask_id][1] + places[mask_id][3])
+                        places[mask_id] = (x, y, right - x, bottom - y)
+                    else:
+                        places[mask_id] = box
             else:
                 # Bbox-only annotation - store metadata for later drawing
                 metadata = ann.copy()
                 metadata['category'] = category
                 self.annotation_metadata[mask_id] = metadata
         
+        for category, _attr in MASK_ATTRIBUTES:
+            mask_array = self._get_mask_array_by_category(category)
+            if mask_array is not None:
+                self._geometry_cache.start_from(category, mask_array, written.get(category, {}))
+
         # Mark combined mask cache as dirty since we modified masks
         self._combined_mask_dirty = True
         cleaned_duplicates = self._normalize_duplicate_instance_categories()

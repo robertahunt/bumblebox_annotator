@@ -12,7 +12,7 @@ import math
 from functools import wraps
 from threading import RLock
 from copy import deepcopy
-from core.coco_masks import encode_mask, decode_segmentation_255
+from core.coco_masks import encode_mask, decode_segmentation_255, mask_box
 from core.categories import CATEGORIES, SHARED_MASK_CATEGORIES
 from core.contributors import AnnotationAttributor
 from core.annotation_policy import default_policy, category_policies
@@ -35,6 +35,19 @@ def _same_text_on_disk(path, text):
         return Path(path).read_text() == text
     except (OSError, UnicodeDecodeError):
         return False
+
+
+def _png_size(path):
+    """(height, width) from a PNG file's header, or None if the file does not start like a PNG."""
+    try:
+        with open(path, 'rb') as handle:
+            header = handle.read(24)
+    except OSError:
+        return None
+    if len(header) < 24 or header[:8] != b'\x89PNG\r\n\x1a\n' or header[12:16] != b'IHDR':
+        return None
+    width, height = int.from_bytes(header[16:20], 'big'), int.from_bytes(header[20:24], 'big')
+    return (height, width) if width and height else None
 
 
 def _same_image_on_disk(path, array):
@@ -445,15 +458,18 @@ class AnnotationManager:
                         raise ValueError(f"Annotation {mask_id} mask shape "
                                          f"{ann['mask'].shape[:2]} does not match {(h, w)}")
                     else:
-                        # Add this instance to combined mask
-                        mask_binary = (ann['mask'] > 0).astype(bool)
-                        combined_mask[mask_binary] = mask_id
+                        # Add this instance to combined mask, inside the box around its pixels
+                        box = mask_box(ann['mask'])
+                        if box is not None:
+                            x, y, width, height = box
+                            region = np.s_[y:y + height, x:x + width]
+                            combined_mask[region][ann['mask'][region] > 0] = mask_id
                 
                 # Save metadata (without mask) and sanitize for JSON
                 ann_meta = {k: v for k, v in ann.items() if k not in ['mask', 'mask_rle']}
                 # A combined ID PNG cannot represent overlapping instances or IDs
                 # reused across categories. Keep an exact, standard RLE as well.
-                ann_meta['mask_coco_rle'] = encode_mask(ann['mask'])
+                ann_meta['mask_coco_rle'] = encode_mask(ann['mask'], box=mask_box(ann['mask']))
                 json_data.append(ann_meta)
             
         # Sanitize JSON data (convert numpy types, handle NaN/Inf)
@@ -656,13 +672,15 @@ class AnnotationManager:
         
         return annotations
     
-    def load_frame_annotations_png(self, project_path, video_id, frame_idx):
+    def load_frame_annotations_png(self, project_path, video_id, frame_idx, mask_boxes=None):
         """Load annotations for a single frame from PNG format (faster)
         
         Args:
             project_path: Path to project directory
             video_id: Video identifier
             frame_idx: Frame index within the video
+            mask_boxes: a dict to fill with {id(mask array): (x, y, width, height)} for the masks
+                whose box is known from decoding them. For a caller that uses the masks at once.
             
         Returns:
             List of annotations with masks, or None if files don't exist
@@ -678,10 +696,16 @@ class AnnotationManager:
         if not png_file.exists() or not json_file.exists():
             return None
         
-        # Load combined mask
-        combined_mask = cv2.imread(str(png_file), cv2.IMREAD_UNCHANGED)
-        if combined_mask is None:
-            return None
+        # The ID image is needed only for rows saved without an exact mask of their own (older
+        # files); otherwise its size, read from its first bytes, is all that is used of it. Decoding
+        # it took 30 ms a frame.
+        combined_mask = None
+        image_size = _png_size(png_file)
+        if image_size is None:
+            combined_mask = cv2.imread(str(png_file), cv2.IMREAD_UNCHANGED)
+            if combined_mask is None:
+                return None
+            image_size = combined_mask.shape[:2]
         
         # Load metadata with error handling
         try:
@@ -721,9 +745,13 @@ class AnnotationManager:
             if mask_id > 0:
                 # Extract this instance's mask from combined mask
                 if 'mask_coco_rle' in ann_meta:
-                    instance_mask = decode_segmentation_255(
-                        ann_meta['mask_coco_rle'], *combined_mask.shape[:2])
+                    instance_mask = decode_segmentation_255(ann_meta['mask_coco_rle'], *image_size,
+                                                            box_of=mask_boxes)
                 else:
+                    if combined_mask is None:
+                        combined_mask = cv2.imread(str(png_file), cv2.IMREAD_UNCHANGED)
+                        if combined_mask is None:
+                            return None
                     instance_mask = (combined_mask == mask_id).astype(np.uint8) * 255
                 
                 # Combine metadata with mask
@@ -735,19 +763,20 @@ class AnnotationManager:
         
         return annotations
     
-    def load_frame_annotations(self, project_path, video_id, frame_idx):
+    def load_frame_annotations(self, project_path, video_id, frame_idx, mask_boxes=None):
         """Load annotations for a single frame (PNG+JSON format for masks, bbox folder for bbox-only)
         
         Args:
             project_path: Path to project directory
             video_id: Video identifier
             frame_idx: Frame index within the video
+            mask_boxes: see load_frame_annotations_png
             
         Returns:
             List of annotations (both mask-based and bbox-only), or empty list if not found
         """
         # Load mask-based annotations from PNG+JSON format (current standard)
-        mask_annotations = self.load_frame_annotations_png(project_path, video_id, frame_idx)
+        mask_annotations = self.load_frame_annotations_png(project_path, video_id, frame_idx, mask_boxes)
         
         if mask_annotations is None:
             mask_annotations = []

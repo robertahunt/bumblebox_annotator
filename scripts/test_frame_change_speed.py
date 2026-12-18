@@ -140,7 +140,7 @@ class FrameChangeTests(unittest.TestCase):
         manager.frame_annotations.clear()
         read = []
         real = manager.load_frame_annotations
-        with patch.object(manager, 'load_frame_annotations', side_effect=lambda *a: read.append(real(*a)) or read[-1]):
+        with patch.object(manager, 'load_frame_annotations', side_effect=lambda *a, **k: read.append(real(*a, **k)) or read[-1]):
             self.go(window, 1)
         [loaded] = [annotations for annotations in read if annotations]
         [kept] = [value for key, value in manager.frame_annotations.items() if key[0] == 'alpha']

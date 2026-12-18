@@ -6012,6 +6012,9 @@ class MainWindow(QMainWindow):
                 # Always load full annotations (canvas will handle display based on view flags)
                 annotations = self.annotation_manager.get_frame_annotations(idx, video_id=self.current_video_id)
                 annotation_source = "cached" if annotations else "disk"
+                # Where each mask read below is, for the canvas, which takes them a few lines on:
+                # nothing changes them in between, so it need not look for them again.
+                mask_boxes = {}
                 
                 if not annotations and self.project_path and self.current_video_id:
                     # Not in cache - load from disk
@@ -6019,7 +6022,8 @@ class MainWindow(QMainWindow):
                     
                     # Load annotations from PNG+JSON format
                     annotations = self.annotation_manager.load_frame_annotations(
-                        self.project_path, self.current_video_id, frame_idx_in_video
+                        self.project_path, self.current_video_id, frame_idx_in_video,
+                        mask_boxes=mask_boxes,
                     )
                     
                     # Update cache. These masks were just read and are only read from here on.
@@ -6056,7 +6060,7 @@ class MainWindow(QMainWindow):
                 if self.current_video_id and self.current_video_id in self.video_mask_colors:
                     mask_colors = self.video_mask_colors[self.current_video_id]
                 
-                self.canvas.set_annotations(annotations, mask_colors)
+                self.canvas.set_annotations(annotations, mask_colors, mask_boxes=mask_boxes)
                 
                 # Register any new colors that were generated
                 self._register_canvas_colors()

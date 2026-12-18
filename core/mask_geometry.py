@@ -37,29 +37,84 @@ def measure_mask(mask, bbox=None):
                         (x + moments['m10'] / area, y + moments['m01'] / area))
 
 
-def write_mask_into(labels, mask, instance_id):
+# id(array) -> (weak reference to it, its box), for arrays whose pixels cannot change (see
+# remember_mask_box). A save asks for the box of each mask several times over: to tell whether the
+# mask changed, to put it in the frame's ID image, to encode it and to record what was saved.
+_KNOWN_BOXES = {}
+
+
+def _unchangeable(mask):
+    return isinstance(mask, np.ndarray) and not mask.flags.writeable and mask.base is None
+
+
+def remember_mask_box(mask, box):
+    """Note the box around a mask so that mask_box need not read the whole array to find it.
+
+    Only for an array that owns its pixels and is marked read-only, and only for as long as it
+    lives; for any other array this does nothing and mask_box scans as usual.
+    """
+    if _unchangeable(mask):
+        key = id(mask)
+        _KNOWN_BOXES[key] = (weakref.ref(mask, lambda _reference, key=key: _KNOWN_BOXES.pop(key, None)),
+                             None if box is None else tuple(int(value) for value in box))
+
+
+def mask_box(mask):
+    """(x, y, width, height) around a 2-D mask's pixels above zero, or None if it has none.
+
+    The box of an array that cannot change is found once and remembered while the array lives.
+    """
+    original = mask
+    known = _KNOWN_BOXES.get(id(mask))
+    if known is not None and known[0]() is mask and _unchangeable(mask):
+        return known[1]
+    mask = np.asarray(mask)
+    transposed = False
+    if mask.dtype == np.bool_:
+        mask = mask.view(np.uint8) if mask.flags.c_contiguous else mask.astype(np.uint8)
+    elif mask.dtype != np.uint8:
+        mask = (mask > 0).astype(np.uint8)  # as everywhere a mask is read: a pixel counts if above zero
+    elif not mask.flags.c_contiguous:
+        if mask.flags.f_contiguous:
+            # Masks decoded by pycocotools are stored column by column. Their transpose is an
+            # ordinary row-by-row array, which OpenCV reads in place; the mask it would first copy.
+            mask, transposed = mask.T, True
+        else:
+            mask = np.ascontiguousarray(mask)
+    x, y, width, height = cv2.boundingRect(mask)
+    if transposed:
+        x, y, width, height = y, x, height, width
+    box = (x, y, width, height) if width and height else None
+    remember_mask_box(original, box)
+    return box
+
+
+WHOLE_ARRAY = 'whole array'  # write_mask_into could not say where it wrote
+
+
+def write_mask_into(labels, mask, instance_id, box=None):
     """labels[mask > 0] = instance_id, touching only the mask's bounding box.
 
     A frame's annotations arrive as one full-frame mask per instance. Writing each into the ID array
     the plain way reads and writes the whole frame per instance (about 12 ms each on a 4056 x 3040
     frame, 0.4 s for 32 instances); finding the box first takes under 1 ms and the rest is the size
-    of the instance.
+    of the instance. box is the (x, y, width, height) around the mask's pixels when the caller has
+    it already, which saves that too.
+
+    Returns the box written inside, None if the mask is empty, or WHOLE_ARRAY for a mask this
+    cannot take a box of.
     """
-    if mask.ndim == 2 and mask.dtype in (np.uint8, np.bool_):
-        if mask.flags.c_contiguous:
-            x, y, width, height = cv2.boundingRect(mask.view(np.uint8))
-        elif mask.flags.f_contiguous:
-            # Masks decoded from COCO RLE are stored column by column. Their transpose is an ordinary
-            # row-by-row array, which OpenCV reads in place; the mask itself it would first copy.
-            y, x, height, width = cv2.boundingRect(mask.T.view(np.uint8))
-        else:
-            labels[mask > 0] = instance_id
-            return
-        if width and height:
-            region = (slice(y, y + height), slice(x, x + width))
-            labels[region][mask[region] > 0] = instance_id
-        return
-    labels[mask > 0] = instance_id
+    if mask.ndim != 2:
+        labels[mask > 0] = instance_id
+        return WHOLE_ARRAY
+    if box is None:
+        box = mask_box(mask)
+    if box is None:
+        return None
+    x, y, width, height = box
+    region = (slice(y, y + height), slice(x, x + width))
+    labels[region][mask[region] > 0] = instance_id
+    return (x, y, width, height)
 
 
 def locate_instances(mask):
@@ -168,6 +223,22 @@ class MaskGeometryCache:
             else:
                 stale[instance_id] = area if before is None else _union(before, area)
 
+    def start_from(self, category, mask, written):
+        """Take a newly filled array's instances from where they were written, without scanning it.
+
+        written is {instance ID: the (x, y, width, height) rectangle its pixels were written in, or
+        None if that is not known}, and must name every instance in the array. Each is looked for
+        inside its rectangle on first use, so one painted over by a later one still gets its true
+        extent, or is found to be gone. Scanning a 4056 x 3040 array for its instances takes 15 ms.
+        """
+        stale = {}
+        for instance_id, box in written.items():
+            if int(instance_id) > 0:
+                stale[int(instance_id)] = None if box is None else (
+                    slice(int(box[1]), int(box[1] + box[3])), slice(int(box[0]), int(box[0] + box[2])))
+        self._categories[category] = {'source': weakref.ref(mask), 'ids': None, 'geometry': {},
+                                      'boxes': {}, 'complete': True, 'stale': stale}
+
     def _entry(self, category, mask):
         entry = self._categories.get(category)
         if entry is None or entry['source']() is not mask:
@@ -186,7 +257,7 @@ class MaskGeometryCache:
             entry['stale'] = {}
             if located is not None and entry['ids'] is None:
                 entry['ids'] = tuple(located)  # ascending, as np.unique gives them
-        elif entry['stale']:
+        elif entry['stale'] or (entry['complete'] and entry['ids'] is None):
             for instance_id, area in entry['stale'].items():
                 box = locate_instance(mask, instance_id, area)
                 if box is not None:
@@ -194,6 +265,15 @@ class MaskGeometryCache:
             entry['stale'] = {}
             entry['ids'] = tuple(sorted(entry['boxes']))
         return entry['boxes']
+
+    def located(self, category, mask):
+        """{instance ID: (row slice, column slice)} for every instance in the array, or None if the
+        array is one whose instances cannot all be placed (see locate_instances). Do not change it."""
+        if mask is None:
+            return None
+        entry = self._entry(category, mask)
+        boxes = self._boxes(entry, mask)
+        return boxes if entry['complete'] else None
 
     def instance_ids(self, category, mask):
         if mask is None:
