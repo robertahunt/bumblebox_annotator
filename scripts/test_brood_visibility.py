@@ -144,14 +144,14 @@ class BroodVisibilityTests(unittest.TestCase):
                     redraw.assert_called_once()
                     sidebar.assert_called_once()
                 self.assertEqual(set(canvas.bbox_items_map), ids)
-                self.assertIsNotNone(canvas._cached_overlay)
+                self.assertIsNotNone(canvas.overlay_pixels())
                 for i in range(window.instance_list.count()):
                     item = window.instance_list.item(i)
                     category = item.data(Qt.ItemDataRole.UserRole)['type']
                     self.assertEqual('[class hidden]' in item.text(), category not in categories)
                 checkbox.click()
                 self.assertFalse(canvas.bbox_items_map)
-                self.assertIsNone(canvas._cached_overlay)
+                self.assertIsNone(canvas.overlay_pixels())
 
     def test_group_switch_preserves_global_layers_and_hidden_instances(self):
         window = self.window()
@@ -166,7 +166,7 @@ class BroodVisibilityTests(unittest.TestCase):
         self.assertFalse(canvas.show_segmentations)
         self.assertFalse(canvas.show_bboxes)
         self.assertFalse(canvas.bbox_items_map)
-        self.assertIsNone(canvas._cached_overlay)
+        self.assertIsNone(canvas.overlay_pixels())
         self.assertEqual(canvas.hidden_instance_keys, hidden)
         window.on_show_segmentations_changed(True)
         window.on_show_bboxes_changed(True)

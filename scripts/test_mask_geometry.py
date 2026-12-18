@@ -20,6 +20,7 @@ from core.mask_geometry import (MAX_LOCATED_ID, MaskGeometry, MaskGeometryCache,
                                 measure_mask, write_mask_into)
 from gui.canvas import ImageCanvas
 from gui.main_window import MainWindow
+from gui.mask_overlay import premultiplied_argb
 
 
 def sample_mask():
@@ -485,16 +486,16 @@ class CanvasGeometryTests(unittest.TestCase):
         order = ('chamber', 'hive', 'pollen', 'nectar') + BROOD_CATEGORIES + ('bee',)
         for hidden in (False, True):
             canvas.set_instance_visible(1, 'nectar', not hidden)
-            expected = np.zeros((64, 64, 4), np.uint8)
+            expected = np.zeros((64, 64), np.uint32)
             for category in order:
                 mask = canvas._get_mask_array_by_category(category)
                 if mask is None or not canvas.annotation_type_visibility[category]:
                     continue
                 for instance_id in np.unique(mask):
                     if instance_id > 0 and canvas.is_instance_enabled(int(instance_id), category):
-                        expected[mask == instance_id] = (
-                            *canvas.display_color_for_instance(int(instance_id), category), canvas.mask_opacity)
-            np.testing.assert_array_equal(canvas._cached_overlay, expected)
+                        expected[mask == instance_id] = premultiplied_argb(
+                            canvas.display_color_for_instance(int(instance_id), category), canvas.mask_opacity)
+            np.testing.assert_array_equal(canvas.overlay_pixels(), expected)
         canvas.set_annotation_type_visibility('hive', False)
         canvas.set_instance_visible(1, 'nectar', True)
         path_items = [item for item in canvas.mask_items if isinstance(item, QGraphicsPathItem)]
@@ -567,11 +568,11 @@ class RefreshTests(unittest.TestCase):
         index = next(i for i in range(window.instance_list.count())
                      if window.instance_list.item(i).data(Qt.ItemDataRole.UserRole)['id'] == 2)
         window.instance_list.clearSelection()
-        with patch.object(canvas, 'rebuild_visualizations', wraps=canvas.rebuild_visualizations) as rebuild, \
+        with patch.object(canvas, '_redraw', wraps=canvas._redraw) as redraw, \
                 patch.object(canvas, 'update_instance_labels', wraps=canvas.update_instance_labels) as labels:
             window.instance_list.setCurrentRow(index)
             window.on_instance_clicked(window.instance_list.item(index))
-            rebuild.assert_called_once()
+            redraw.assert_called_once_with(everything=False)  # and only where the two masks are
             labels.assert_called_once()
         self.assertEqual(canvas.editing_instance_id, 2)
         np.testing.assert_array_equal(canvas.nectar_mask == 1, edited > 0)

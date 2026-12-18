@@ -21,11 +21,16 @@ from pathlib import Path
 import cv2
 import time
 from core.mask_editing import enclosed_mask_region
-from core.mask_geometry import MaskGeometryCache, measure_mask, write_mask_into
+from core.mask_geometry import MaskGeometry, MaskGeometryCache, measure_mask, write_mask_into
 from core.instance_colors import contrasting_instance_colors, random_vivid_color, vivid_color
 from gui.keypoint_layer import KeypointLayer
 from gui.magnifier import CursorViews
+from gui.mask_overlay import MaskOverlayItem, premultiplied_argb
+from PyQt6 import sip
 from core import keypoints as keypoints_module
+
+
+_UNMEASURED = object()  # the edit buffer has changed since it was last measured
 
 
 class OutwardBBoxRectItem(QGraphicsRectItem):
@@ -125,6 +130,7 @@ class ImageCanvas(QGraphicsView):
         self.selected_instance_category = None
         self.masks_visible = True  # Track mask visibility state
         self.label_items = []  # List of QGraphicsTextItem for instance labels
+        self._labels = {}  # {(instance ID, category): ((x, y, colour), its item in label_items)}
         self.labels_visible = True  # Track label visibility state
         self.labels_visible_before_hiding = True  # Remember label state while masks are toggled off
         self.aruco_label_items = []  # List of QGraphicsTextItem for ArUco labels
@@ -145,10 +151,19 @@ class ImageCanvas(QGraphicsView):
         self.editing_instance_id = -1  # ID of instance being edited
         self.editing_instance_category = None
         self._editing_started_with_pixels = False
-        self.editing_mask_item = None  # Visualization item for editing mask
+        # The instance being edited, drawn above the others from the edit buffer by a second
+        # in-place layer. _edit_overlay_shows says it currently pictures an edit.
+        self.edit_overlay = None
+        self._edit_overlay_shows = False
         self.editing_bbox_item = None  # Visualization item for active editing bbox
-        self._cached_overlay = None  # Cached RGBA overlay for regular masks
-        self._editing_overlay_cache = None  # Cached RGBA overlay for editing mask
+        # The coloured masks of finished instances: one layer drawn from an array that is changed in
+        # place (gui/mask_overlay.py). _overlay_current says its pixels match the masks; rectangles
+        # where they no longer do, after an edit, wait in _stale_overlay_regions for the next redraw.
+        self.mask_overlay = None
+        self._overlay_current = False
+        self._stale_overlay_regions = []
+        self._overlay_painted_with = None  # _overlay_inputs() when the overlay was last painted
+        self._outline_paths = {}  # {(category, instance ID): (its measurement, its traced outline)}
         self._is_actively_drawing = False  # Flag to skip expensive updates during drawing
         self.brush_history_limit = 10
         self.brush_undo_stack = []
@@ -268,6 +283,42 @@ class ImageCanvas(QGraphicsView):
         self.overview = self.cursor_views.overview
 
     VIEWING_TOOLS = frozenset({'pan', 'measure'})
+
+    @property
+    def editing_mask(self):
+        """The edit buffer: a binary H x W mask of the instance being edited, or None.
+
+        Whoever takes it from outside may write into it, so its kept measurements are dropped on
+        every access here. The canvas itself reads self._editing_mask and says when it wrote.
+        """
+        self._edit_buffer_changed()
+        return self._editing_mask
+
+    @editing_mask.setter
+    def editing_mask(self, mask):
+        self._editing_mask = mask
+        self._edit_buffer_changed()
+
+    def _edit_buffer_changed(self):
+        self._edit_bbox_memo = self._edit_geometry_memo = _UNMEASURED
+
+    def _edit_bbox(self):
+        """(x, y, width, height) around the edit buffer's pixels, or None if it has none.
+
+        Reading a 4056 x 3040 buffer to find this takes about a millisecond and a click used to do
+        it a dozen times over; now it is read once after each change.
+        """
+        if self._edit_bbox_memo is _UNMEASURED:
+            self._edit_bbox_memo = self.get_mask_bbox(self._editing_mask)
+        return self._edit_bbox_memo
+
+    def _edit_geometry(self):
+        """Area, bounding box and centroid of the edit buffer, measured once after each change."""
+        if self._edit_geometry_memo is _UNMEASURED:
+            bbox = self._edit_bbox()
+            self._edit_geometry_memo = (MaskGeometry() if bbox is None
+                                        else measure_mask(self._editing_mask, bbox=bbox))
+        return self._edit_geometry_memo
 
     def set_view_only(self, view_only):
         """Let the frame be looked at but not changed: editing tools ignore the mouse and keys."""
@@ -882,17 +933,11 @@ class ImageCanvas(QGraphicsView):
         if active_id <= 0:
             return None
 
-        if active_id == self.editing_instance_id and self.editing_mask is not None:
-            mask = self.editing_mask
-        else:
-            mask_array, _ = self._get_mask_array_for_instance(active_id, category)
-            mask = (mask_array == active_id).astype(np.uint8) if mask_array is not None else None
-
-        if mask is not None:
-            # Scan the binary mask directly without allocating coordinates for every pixel.
-            x, y, width, height = cv2.boundingRect(mask)
-            if width > 0 and height > 0:
-                return QRectF(float(x), float(y), float(width), float(height))
+        # The live edit buffer is measured as it is; a finished mask's box is cached.
+        bbox = self.get_instance_geometry(active_id, category).bbox
+        if bbox is not None:
+            x, y, width, height = bbox
+            return QRectF(float(x), float(y), float(width), float(height))
 
         # Box-only annotations and blank new instances do not yet have mask bounds.
         bbox = self.annotation_metadata.get(active_id, {}).get('bbox')
@@ -930,10 +975,10 @@ class ImageCanvas(QGraphicsView):
 
         if (
             self.editing_instance_id > 0 and
-            self.editing_mask is not None and
-            0 <= y < self.editing_mask.shape[0] and
-            0 <= x < self.editing_mask.shape[1] and
-            self.editing_mask[y, x] > 0
+            self._editing_mask is not None and
+            0 <= y < self._editing_mask.shape[0] and
+            0 <= x < self._editing_mask.shape[1] and
+            self._editing_mask[y, x] > 0
         ):
             return self.editing_instance_id, (
                 self.editing_instance_category or
@@ -1043,14 +1088,7 @@ class ImageCanvas(QGraphicsView):
                 pass
         self.mask_items.clear()
         
-        for item in self.label_items:
-            try:
-                if item.scene() == self.scene:
-                    self.scene.removeItem(item)
-            except (RuntimeError, AttributeError):
-                # Item already deleted by Qt or invalid
-                pass
-        self.label_items.clear()
+        self._clear_instance_labels()
 
         for item in self.aruco_label_items:
             try:
@@ -1079,19 +1117,11 @@ class ImageCanvas(QGraphicsView):
                 pass
             self.selection_border_item = None
         
-        if self.editing_mask_item:
-            try:
-                if self.editing_mask_item.scene() == self.scene:
-                    self.scene.removeItem(self.editing_mask_item)
-            except (RuntimeError, AttributeError):
-                # Item already deleted by Qt or invalid
-                pass
-            self.editing_mask_item = None
         self._remove_editing_bbox_item()
         
-        # Clear cached overlays to free memory
-        self._cached_overlay = None
-        self._editing_overlay_cache = None
+        # The overlays' arrays are kept for the next frame; the scene, cleared below, must not own them.
+        self._detach_overlay()
+        self._detach_edit_overlay()
         
         # Delete old image data
         old_image = self.current_image
@@ -1185,6 +1215,9 @@ class ImageCanvas(QGraphicsView):
         self._last_brush_cursor_pos = None
         self.cursor_views.clear()
         self._set_default_cursor_for_current_tool()
+        self._detach_overlay()
+        self._detach_edit_overlay()
+        self.mask_overlay = self.edit_overlay = None  # no image: give the memory back
         self.scene.clear()
         self.keypoint_layer.forget_items()
         self.keypoint_layer.reset_for_frame()
@@ -1201,6 +1234,7 @@ class ImageCanvas(QGraphicsView):
         self._bee_display_colors.clear()
         self._bee_color_preferences.clear()
         self.label_items = []  # Clear instance label items
+        self._labels = {}
         self.aruco_label_items = []
         self.aruco_instance_labels = {}
         self.positive_points = []
@@ -1832,11 +1866,11 @@ class ImageCanvas(QGraphicsView):
         """Find a split-capable segmentation source at a scene position."""
         x, y = int(scene_pos.x()), int(scene_pos.y())
 
-        if self.editing_instance_id > 0 and self.editing_mask is not None:
+        if self.editing_instance_id > 0 and self._editing_mask is not None:
             if (
-                0 <= y < self.editing_mask.shape[0] and
-                0 <= x < self.editing_mask.shape[1] and
-                self.editing_mask[y, x] > 0 and
+                0 <= y < self._editing_mask.shape[0] and
+                0 <= x < self._editing_mask.shape[1] and
+                self._editing_mask[y, x] > 0 and
                 self._is_editing_mask_visible()
             ):
                 category = self.editing_instance_category or self.annotation_metadata.get(
@@ -1848,7 +1882,7 @@ class ImageCanvas(QGraphicsView):
                     'y': y,
                     'instance_id': int(self.editing_instance_id),
                     'category': category,
-                    'mask_pixels': self.editing_mask > 0,
+                    'mask_pixels': self._editing_mask > 0,
                 }
 
         instance_id, category = self._find_instance_entry_at_point(x, y)
@@ -1955,10 +1989,11 @@ class ImageCanvas(QGraphicsView):
         new_id = self._next_available_instance_id()
 
         if split_info['kind'] == 'editing':
-            self.editing_mask[component_pixels] = 0
+            self._editing_mask[component_pixels] = 0
+            self._edit_buffer_changed()
             mask_array = self._get_mask_array_by_category(category)
             if mask_array is None:
-                mask_array = np.zeros(self.editing_mask.shape, dtype=np.int32)
+                mask_array = np.zeros(self._editing_mask.shape, dtype=np.int32)
                 self._set_mask_array_by_category(category, mask_array)
             mask_array[component_pixels] = new_id
         else:
@@ -1977,7 +2012,7 @@ class ImageCanvas(QGraphicsView):
 
         self._combined_mask_dirty = True
         self._cached_instance_ids = None
-        self._cached_overlay = None
+        self._overlay_current = False
         self._geometry_cache.invalidate_instances(category, (old_id, new_id))
         self._clear_brush_history()
 
@@ -2031,7 +2066,7 @@ class ImageCanvas(QGraphicsView):
 
         fill_action = QAction("Fill Enclosed Area", self)
         fill_action.setEnabled(
-            self.editing_mask is not None and self.editing_instance_id > 0
+            self._editing_mask is not None and self.editing_instance_id > 0
         )
         fill_action.triggered.connect(
             lambda checked=False, pos=QPointF(scene_pos): self.fill_enclosed_region_at(pos)
@@ -2073,7 +2108,7 @@ class ImageCanvas(QGraphicsView):
 
         subtract_action = QAction("Subtract Filled Area", self)
         subtract_action.setEnabled(
-            self.editing_mask is not None and self.editing_instance_id > 0
+            self._editing_mask is not None and self.editing_instance_id > 0
         )
         subtract_action.triggered.connect(
             lambda checked=False, pos=QPointF(scene_pos): self.subtract_enclosed_region_at(pos)
@@ -2364,16 +2399,16 @@ class ImageCanvas(QGraphicsView):
                     self._update_editing_visualization(update_labels=False)
                 deleted_empty_instance = False
                 if (
-                    self.editing_mask is not None and
-                    not np.any(self.editing_mask > 0) and
+                    self._editing_mask is not None and
+                    self._edit_bbox() is None and
                     self._should_delete_empty_editing_instance()
                 ):
                     instance_id = self.editing_instance_id
                     category = self.editing_instance_category
                     self.delete_instance(instance_id, category=category)
                     deleted_empty_instance = True
-                elif self.editing_mask is not None and self.selected_mask_idx == self.editing_instance_id:
-                    self.add_selection_border(self.editing_mask)
+                elif self._editing_mask is not None and self.selected_mask_idx == self.editing_instance_id:
+                    self.add_selection_border(None, centroid=self._edit_geometry().centroid)
                     self.update_instance_labels()
                 
                 # Emit annotation_changed now that drawing is complete
@@ -2685,9 +2720,9 @@ class ImageCanvas(QGraphicsView):
         # editing mask. This applies equally to additive and erasing strokes.
         half_brush = self.brush_size // 2 + 1
         min_x = max(0, min(x1, x2) - half_brush)
-        max_x = min(self.editing_mask.shape[1], max(x1, x2) + half_brush + 1)
+        max_x = min(self._editing_mask.shape[1], max(x1, x2) + half_brush + 1)
         min_y = max(0, min(y1, y2) - half_brush)
-        max_y = min(self.editing_mask.shape[0], max(y1, y2) + half_brush + 1)
+        max_y = min(self._editing_mask.shape[0], max(y1, y2) + half_brush + 1)
 
         if max_x <= min_x or max_y <= min_y:
             return
@@ -2703,7 +2738,7 @@ class ImageCanvas(QGraphicsView):
         allowed_pixels = stroke_mask > 0
         if (
             self.no_draw_zone_mask is not None and
-            self.no_draw_zone_mask.shape == self.editing_mask.shape
+            self.no_draw_zone_mask.shape == self._editing_mask.shape
         ):
             allowed_pixels &= (
                 self.no_draw_zone_mask[min_y:max_y, min_x:max_x] == 0
@@ -2711,8 +2746,9 @@ class ImageCanvas(QGraphicsView):
         if not np.any(allowed_pixels):
             return
 
-        editing_crop = self.editing_mask[min_y:max_y, min_x:max_x]
+        editing_crop = self._editing_mask[min_y:max_y, min_x:max_x]
         editing_crop[allowed_pixels] = 255 if self.current_tool == 'brush' else 0
+        self._edit_buffer_changed()
         
         # Repaint from the actual edit mask, so unchanged/protected pixels in the
         # bounding rectangle retain their exact values without a full-frame dirty mask.
@@ -2748,7 +2784,7 @@ class ImageCanvas(QGraphicsView):
             self._viz_update_timer.stop()
             self._flush_pending_viz_update()
 
-        if self.editing_mask is None or self.editing_instance_id <= 0:
+        if self._editing_mask is None or self.editing_instance_id <= 0:
             print("Fill skipped: no active brush-edit instance.")
             return False
 
@@ -2758,12 +2794,12 @@ class ImageCanvas(QGraphicsView):
 
         x = int(scene_pos.x())
         y = int(scene_pos.y())
-        h, w = self.editing_mask.shape
+        h, w = self._editing_mask.shape
         if x < 0 or x >= w or y < 0 or y >= h:
             print("Fill skipped: click was outside the image.")
             return False
 
-        if self.editing_mask[y, x] > 0:
+        if self._editing_mask[y, x] > 0:
             print("Fill skipped: click inside the unfilled enclosed area, not on the outline.")
             return False
 
@@ -2787,7 +2823,7 @@ class ImageCanvas(QGraphicsView):
             return False
 
         fill_region = enclosed_mask_region(
-            self.editing_mask, (x, y), protected_mask=self.no_draw_zone_mask,
+            self._editing_mask, (x, y), protected_mask=self.no_draw_zone_mask,
             boundary_mask=boundary_mask,
         )
         if fill_region is None:
@@ -2795,11 +2831,12 @@ class ImageCanvas(QGraphicsView):
             return False
 
         self._push_current_brush_undo_snapshot()
-        self.editing_mask[fill_region] = 255
+        self._editing_mask[fill_region] = 255
+        self._edit_buffer_changed()
         self._update_editing_visualization_incremental(fill_region)
 
         if self.selected_mask_idx == self.editing_instance_id:
-            self.add_selection_border(self.editing_mask)
+            self.add_selection_border(None, centroid=self._edit_geometry().centroid)
             self.update_instance_labels()
 
         self.annotation_changed.emit()
@@ -2819,40 +2856,41 @@ class ImageCanvas(QGraphicsView):
             self._viz_update_timer.stop()
             self._flush_pending_viz_update()
 
-        if self.editing_mask is None or self.editing_instance_id <= 0:
+        if self._editing_mask is None or self.editing_instance_id <= 0:
             print("Subtract skipped: no active brush-edit instance.")
             return False
 
         x = int(scene_pos.x())
         y = int(scene_pos.y())
-        h, w = self.editing_mask.shape
+        h, w = self._editing_mask.shape
         if x < 0 or x >= w or y < 0 or y >= h:
             print("Subtract skipped: click was outside the image.")
             return False
 
-        if self.editing_mask[y, x] == 0:
+        if self._editing_mask[y, x] == 0:
             print("Subtract skipped: click inside the filled area to remove, not on the erased outline.")
             return False
 
         subtract_region = enclosed_mask_region(
-            self.editing_mask, (x, y), filled=True,
+            self._editing_mask, (x, y), filled=True,
             protected_mask=self.no_draw_zone_mask,
         )
         if subtract_region is None:
             print("Subtract skipped: the clicked region is open or protected.")
             return False
 
-        current_pixels = self.editing_mask > 0
+        current_pixels = self._editing_mask > 0
         if not np.any(current_pixels & ~subtract_region):
             print("Subtract skipped: region would remove the entire active mask.")
             return False
 
         self._push_current_brush_undo_snapshot()
-        self.editing_mask[subtract_region] = 0
+        self._editing_mask[subtract_region] = 0
+        self._edit_buffer_changed()
         self._update_editing_visualization_incremental(subtract_region)
 
         if self.selected_mask_idx == self.editing_instance_id:
-            self.add_selection_border(self.editing_mask)
+            self.add_selection_border(None, centroid=self._edit_geometry().centroid)
             self.update_instance_labels()
 
         self.annotation_changed.emit()
@@ -2867,15 +2905,23 @@ class ImageCanvas(QGraphicsView):
 
     def _make_editing_mask_snapshot(self):
         """Return a compressed binary snapshot of the active editing mask."""
-        if self.editing_mask is None or self.editing_instance_id <= 0:
+        if self._editing_mask is None or self.editing_instance_id <= 0:
             return None
 
-        binary_mask = self.editing_mask.reshape(-1) > 0
+        # One bit per pixel inside the mask's bounding box. Packing the whole frame took 4 ms at
+        # the start of every stroke and again at its end.
+        bbox = self._edit_bbox()
+        if bbox is None:
+            data = np.zeros(0, dtype=np.uint8)
+        else:
+            x, y, width, height = bbox
+            data = np.packbits(self._editing_mask[y:y + height, x:x + width].reshape(-1) > 0)
         return {
             'instance_id': self.editing_instance_id,
             'category': self.editing_instance_category,
-            'shape': self.editing_mask.shape,
-            'data': np.packbits(binary_mask)
+            'shape': self._editing_mask.shape,
+            'bbox': bbox,
+            'data': data
         }
 
     def _snapshots_equal(self, first, second):
@@ -2886,6 +2932,7 @@ class ImageCanvas(QGraphicsView):
             first['instance_id'] == second['instance_id'] and
             first.get('category') == second.get('category') and
             first['shape'] == second['shape'] and
+            first['bbox'] == second['bbox'] and
             np.array_equal(first['data'], second['data'])
         )
 
@@ -2898,19 +2945,17 @@ class ImageCanvas(QGraphicsView):
         category = snapshot.get('category') or self.annotation_metadata.get(
             instance_id, {}
         ).get('category', self.current_annotation_type)
-        shape = snapshot['shape']
-        total_pixels = shape[0] * shape[1]
-        restored = np.unpackbits(snapshot['data'], count=total_pixels)
-        self.editing_mask = restored.reshape(shape).astype(np.uint8) * 255
+        restored = np.zeros(snapshot['shape'], dtype=np.uint8)
+        if snapshot['bbox'] is not None:
+            x, y, width, height = snapshot['bbox']
+            bits = np.unpackbits(snapshot['data'], count=width * height)
+            restored[y:y + height, x:x + width] = bits.reshape(height, width) * 255
+        self.editing_mask = restored
         self.editing_instance_id = instance_id
         self.editing_instance_category = category
         self.selected_mask_idx = instance_id
         self.selected_instance_category = category
         self._dirty_region = None
-
-        if self._editing_overlay_cache is not None:
-            del self._editing_overlay_cache
-            self._editing_overlay_cache = None
 
         self._update_editing_visualization()
         self.annotation_changed.emit()
@@ -3004,7 +3049,7 @@ class ImageCanvas(QGraphicsView):
         if getattr(self, mask_array_name) is None:
             h, w = binary_mask.shape[:2]
             setattr(self, mask_array_name, np.zeros((h, w), dtype=np.int32))
-            self._cached_overlay = None  # Clear cache
+            self._overlay_current = False
         
         mask_array = getattr(self, mask_array_name)
         
@@ -3027,10 +3072,14 @@ class ImageCanvas(QGraphicsView):
 
         self.set_instance_visible(mask_id, category, True, rebuild=False)
         
-        # Include neighbors whose pixels are replaced by this mask.
+        # Include neighbors whose pixels are replaced by this mask. Saying where the mask is lets
+        # each of them be found again there instead of in the whole frame.
         affected_ids = set(np.unique(mask_array[binary_mask])) | {mask_id}
         mask_array[binary_mask] = mask_id
-        self._geometry_cache.invalidate_instances(category, affected_ids)
+        added_box = self.get_mask_bbox(binary_mask)
+        self._geometry_cache.invalidate_instances(category, affected_ids, region=added_box or (0, 0, 0, 0))
+        if added_box is not None:
+            self._stale_overlay_regions.append(added_box)
         
         # Mark combined mask cache as dirty
         self._combined_mask_dirty = True
@@ -3180,7 +3229,7 @@ class ImageCanvas(QGraphicsView):
 
         editing_matches = (
             self.editing_instance_id == instance_id and
-            self.editing_mask is not None and
+            self._editing_mask is not None and
             (
                 old_category is None or
                 self.editing_instance_category is None or
@@ -3188,7 +3237,7 @@ class ImageCanvas(QGraphicsView):
             )
         )
         if editing_matches:
-            mask_shape = self.editing_mask.shape
+            mask_shape = self._editing_mask.shape
             if self.editing_instance_category:
                 found_categories.append(self.editing_instance_category)
 
@@ -3211,7 +3260,7 @@ class ImageCanvas(QGraphicsView):
             if mask_shape is not None else None
         )
         if editing_matches and source_pixels is not None:
-            source_pixels |= self.editing_mask > 0
+            source_pixels |= self._editing_mask > 0
 
         for _category, mask_attr in categories:
             mask_array = getattr(self, mask_attr)
@@ -3308,10 +3357,10 @@ class ImageCanvas(QGraphicsView):
     def get_instance_geometry(self, instance_id, category=None):
         mask_array, category = self._get_mask_array_for_instance(instance_id, category)
         if (instance_id == self.editing_instance_id and category == self.editing_instance_category
-                and self.editing_mask is not None):
-            # The edit buffer is also written by SAM2/refinement and undo/redo.
-            # Measure this one live buffer; only unchanged stored masks are cached.
-            return measure_mask(self.editing_mask)
+                and self._editing_mask is not None):
+            # The edit buffer is also written by SAM2/refinement and undo/redo, so it is
+            # measured apart from the stored masks, once after each change to it.
+            return self._edit_geometry()
         return self._geometry_cache.geometry(category, mask_array, instance_id)
 
     def _get_mask_array_by_category(self, category):
@@ -3335,6 +3384,23 @@ class ImageCanvas(QGraphicsView):
             category = 'bee'
         return (str(category), int(instance_id))
 
+    def _erase_stored_instance(self, category, mask_array, instance_id):
+        """Zero one instance in an ID array, reading and writing only its bounding box.
+
+        Returns the (x, y, width, height) that held it, or None if it had no pixels there. The box
+        comes from the geometry cache, so nothing is scanned to find out the instance is absent.
+        """
+        bbox = self._geometry_cache.geometry(category, mask_array, instance_id).bbox
+        if bbox is None:
+            return None
+        x, y, width, height = bbox
+        region = mask_array[y:y + height, x:x + width]
+        region[region == instance_id] = 0
+        self._geometry_cache.invalidate_instances(category, (instance_id,), region=bbox)
+        self._stale_overlay_regions.append(bbox)
+        self._combined_mask_dirty = True
+        return bbox
+
     def _remove_instance_from_other_category_masks(self, instance_id, keep_category):
         """Ensure one instance ID is represented by only one category mask."""
         removed_categories = []
@@ -3343,10 +3409,9 @@ class ImageCanvas(QGraphicsView):
                 continue
 
             mask_array = getattr(self, mask_attr)
-            if mask_array is not None and np.any(mask_array == instance_id):
-                mask_array[mask_array == instance_id] = 0
+            if mask_array is not None and self._erase_stored_instance(
+                    category, mask_array, instance_id) is not None:
                 removed_categories.append(category)
-                self._geometry_cache.invalidate_instances(category, (instance_id,))
 
         if removed_categories:
             self._combined_mask_dirty = True
@@ -3425,7 +3490,7 @@ class ImageCanvas(QGraphicsView):
                 seen.add(key)
                 entries.append({'id': int(instance_id), 'category': category})
 
-        if self.editing_instance_id > 0 and self.editing_mask is not None:
+        if self.editing_instance_id > 0 and self._editing_mask is not None:
             category = self.editing_instance_category or self.annotation_metadata.get(
                 self.editing_instance_id, {}
             ).get('category', self.current_annotation_type)
@@ -3480,10 +3545,144 @@ class ImageCanvas(QGraphicsView):
             self._combined_mask_dirty = True
             self._geometry_cache.invalidate()
             
+    def _detach_overlay(self):
+        """Take the overlay out of the scene, which deletes the items it owns when it is cleared."""
+        self._overlay_current = False
+        self._stale_overlay_regions = []
+        overlay = self.mask_overlay
+        if overlay is None:
+            return
+        if sip.isdeleted(overlay):
+            self.mask_overlay = None
+        elif overlay.scene() is not None:
+            overlay.scene().removeItem(overlay)
+
+    def _hide_overlay(self, forget=True):
+        """Stop showing the overlay. forget says its pixels no longer match the masks; without it
+        they are kept, with the rectangles still to repaint, for when it is shown again."""
+        if forget:
+            self._overlay_current = False
+            self._stale_overlay_regions = []
+        overlay = self.mask_overlay
+        if overlay is None:
+            return
+        if sip.isdeleted(overlay):
+            self.mask_overlay = None
+            self._overlay_current = False
+        else:
+            overlay.setVisible(False)
+
+    def _overlay_for(self, height, width):
+        """The overlay layer for a frame of this size, in the scene and visible."""
+        overlay = self.mask_overlay
+        if overlay is None or sip.isdeleted(overlay) or overlay.frame_shape != (height, width):
+            if overlay is not None and not sip.isdeleted(overlay) and overlay.scene() is not None:
+                overlay.scene().removeItem(overlay)
+            overlay = self.mask_overlay = MaskOverlayItem(height, width)
+            self._overlay_current = False
+        if overlay.scene() is not self.scene:
+            self.scene.addItem(overlay)
+        overlay.setVisible(True)
+        return overlay
+
+    def overlay_pixels(self):
+        """The colours shown for finished masks, or None while no such overlay is shown.
+
+        An H x W array with one premultiplied ARGB value per pixel
+        (gui.mask_overlay.premultiplied_argb); 0 is transparent.
+        """
+        overlay = self.mask_overlay
+        if not self._overlay_current or overlay is None or sip.isdeleted(overlay) or not overlay.isVisible():
+            return None
+        return overlay.pixels
+
+    def _overlay_inputs(self):
+        """The switches that decide which finished masks are coloured, and how strongly."""
+        return (tuple(sorted(self.annotation_type_visibility.items())),
+                frozenset(self.hidden_instance_keys), int(self.mask_opacity),
+                bool(self.distinct_bee_colors_enabled))
+
+    def _shown_mask_instances(self):
+        """(instance IDs in painting order, {instance ID: (category, ID array)}) for the finished
+        instances whose class switch and own switch are on. Later ones are painted over earlier."""
+        mask_lookup = {}
+        for category, mask_array in self._mask_sources():
+            if mask_array is None or not self.annotation_type_visibility.get(category, True):
+                continue
+            for instance_id in self._stored_instance_ids(category, mask_array):
+                if instance_id > 0 and self.is_instance_enabled(instance_id, category):
+                    mask_lookup[instance_id] = (category, mask_array)
+        render_order = ('chamber', 'hive', 'pollen', 'nectar') + BROOD_ANNOTATION_CATEGORIES + ('bee',)
+        instance_ids = [iid for cat in render_order
+                        for iid, (category, _) in mask_lookup.items() if category == cat]
+        return instance_ids, mask_lookup
+
+    def _paint_overlay(self, instance_ids, mask_lookup, regions=()):
+        """Colour the overlay from the ID arrays: all of it if its pixels are not current, else
+        only inside the given (x, y, width, height) rectangles, leaving every other pixel as it is."""
+        h, w = next(mask.shape for _, mask in self._mask_sources() if mask is not None)
+        overlay = self._overlay_for(h, w)
+        if not self._overlay_current:
+            overlay.clear()
+            clips = [(0, 0, w, h)]
+        else:
+            clips = []
+            for x, y, width, height in regions:
+                left, top = max(0, int(x)), max(0, int(y))
+                right, bottom = min(w, int(x + width)), min(h, int(y + height))
+                if right > left and bottom > top:
+                    overlay.clear_rectangle(left, top, right, bottom)
+                    clips.append((left, top, right, bottom))
+        alpha = min(max(int(self.mask_opacity), 0), 255)
+        for instance_id in instance_ids:
+            category, mask_array = mask_lookup[instance_id]
+            # Asked for every instance: this also replaces a stale stored colour of a
+            # fixed-colour category.
+            color = self.display_color_for_instance(instance_id, category)
+            if mask_array.shape[:2] != (h, w):
+                print(f"Warning: rebuild_visualizations skipping instance {instance_id} – "
+                      f"mask shape {mask_array.shape[:2]} != overlay shape {(h, w)}")
+                continue
+            bbox = self.get_instance_geometry(instance_id, category).bbox
+            if bbox is None:
+                continue
+            x, y, width, height = bbox
+            value = premultiplied_argb(color, alpha)
+            for clip_left, clip_top, clip_right, clip_bottom in clips:
+                left, top = max(x, clip_left), max(y, clip_top)
+                right, bottom = min(x + width, clip_right), min(y + height, clip_bottom)
+                if right > left and bottom > top:
+                    overlay.paint_where(left, top, right, bottom,
+                                        mask_array[top:bottom, left:right] == instance_id, value)
+        self._overlay_current = True
+        self._overlay_painted_with = self._overlay_inputs()
+
     def rebuild_visualizations(self):
         """Rebuild all visualizations (masks and/or bboxes) based on display flags"""
+        self._redraw(everything=True)
+
+    def _redraw_changed_instances(self):
+        """Redraw after an edit changed finished masks only inside the rectangles noted in
+        _stale_overlay_regions: the overlay is repainted there and nowhere else, then the items
+        drawn per instance (boxes, outlines, labels) are made again. The same serves when only the
+        mask or box layer was switched on or off, which changes no mask colour.
+
+        A change to which masks are coloured or how (a class or instance switched, opacity,
+        colours) needs rebuild_visualizations() instead.
+        """
+        self._redraw(everything=False)
+
+    def _redraw(self, everything):
         if self._update_bee_display_colors():
             self._update_editing_visualization(update_labels=False)
+            everything = True  # bees were given colours, so all of them are painted again
+        if not everything and self._overlay_current and self._overlay_painted_with != self._overlay_inputs():
+            # A switch was changed with its redraw put off (rebuild=False): pixels outside the
+            # edited rectangles may be out of date too.
+            everything = True
+        if everything:
+            self._overlay_current = False
+            self._stale_overlay_regions = []
         # Clear existing visualization items
         for item in self.mask_items:
             try:
@@ -3509,7 +3708,7 @@ class ImageCanvas(QGraphicsView):
         has_masks = any(mask is not None for _, mask in self._mask_sources())
 
         if not has_masks:
-            self._cached_overlay = None
+            self._hide_overlay()
             # Still draw bbox-only annotations if we have them
             if self.show_bboxes:
                 self._draw_bboxes_from_metadata()
@@ -3518,65 +3717,12 @@ class ImageCanvas(QGraphicsView):
             self.keypoint_layer.redraw()  # bbox-only instances may carry keypoints
             return
         
-        # Collect all instance IDs from all masks
-        all_instance_ids = []
-        mask_lookup = {}  # Map instance_id -> (mask_type, mask_array)
-        
-        for category, mask_array in self._mask_sources():
-            if mask_array is None or not self.annotation_type_visibility.get(category, True):
-                continue
-            for instance_id in self._stored_instance_ids(category, mask_array):
-                if instance_id > 0 and self.is_instance_enabled(instance_id, category):
-                    mask_lookup[instance_id] = (category, mask_array)
-        render_order = ('chamber', 'hive', 'pollen', 'nectar') + BROOD_ANNOTATION_CATEGORIES + ('bee',)
-        all_instance_ids = [iid for cat in render_order
-                            for iid, (category, _) in mask_lookup.items() if category == cat]
+        all_instance_ids, mask_lookup = self._shown_mask_instances()
 
         # Draw segmentation masks if enabled
         if self._segmentation_overlays_visible() and len(all_instance_ids) > 0:
-            h, w = next(mask.shape for _, mask in self._mask_sources() if mask is not None)
-
-            # Create composite overlay for all instances
-            overlay = np.zeros((h, w, 4), dtype=np.uint8)
-            
-            # Render each instance with category-based color
-            for instance_id in all_instance_ids:
-                # Get category and mask array
-                category, mask_array = mask_lookup[instance_id]
-                
-                # Get metadata
-                metadata = self.annotation_metadata.get(instance_id, {})
-                
-                # Get color for this instance. This intentionally rewrites
-                # stale colors for fixed-color categories.
-                color = self.display_color_for_instance(instance_id, category)
-                
-                # Apply color with appropriate opacity
-                if mask_array.shape[:2] != (h, w):
-                    print(f"Warning: rebuild_visualizations skipping instance {instance_id} – "
-                          f"mask shape {mask_array.shape[:2]} != overlay shape {(h, w)}")
-                    continue
-                bbox = self.get_instance_geometry(instance_id, category).bbox
-                if bbox is None:
-                    continue
-                x, y, width, height = bbox
-                region = np.s_[y:y + height, x:x + width]
-                mask_pixels = mask_array[region] == instance_id
-                alpha = self.mask_opacity
-                overlay[region][mask_pixels] = [color[0], color[1], color[2], alpha]
-            
-            # Cache the overlay for incremental updates
-            self._cached_overlay = overlay
-            
-            # Convert to QPixmap and add to scene
-            q_image = QImage(overlay.data, w, h, w * 4, QImage.Format.Format_RGBA8888)
-            pixmap = QPixmap.fromImage(q_image.copy())  # copy to prevent memory leak
-            
-            mask_item = QGraphicsPixmapItem(pixmap)
-            mask_item.setZValue(1)
-            mask_item.setVisible(self._segmentation_overlays_visible())
-            self.scene.addItem(mask_item)
-            self.mask_items.append(mask_item)
+            regions, self._stale_overlay_regions = self._stale_overlay_regions, []
+            self._paint_overlay(all_instance_ids, mask_lookup, regions)
             
             # Add marker for selected instance using the optimized method
             if self.selected_mask_idx > 0:
@@ -3585,7 +3731,9 @@ class ImageCanvas(QGraphicsView):
             # Draw outlines for hive and chamber instances (helps distinguish overlapping regions)
             self._draw_instance_outlines(all_instance_ids, mask_lookup)
         else:
-            self._cached_overlay = None
+            # Hidden by the layer switch, the pixels stay good for when it is switched back on.
+            # With no instance to colour, the next one has the whole overlay painted.
+            self._hide_overlay(forget=len(all_instance_ids) == 0)
         
         # Draw bounding boxes if enabled
         if self.show_bboxes:
@@ -3701,8 +3849,9 @@ class ImageCanvas(QGraphicsView):
         if self.editing_instance_id <= 0:
             return None
 
-        if self.editing_mask is not None and np.any(self.editing_mask > 0):
-            return self.get_mask_bbox(self.editing_mask)
+        bbox = self._edit_bbox()
+        if bbox is not None:
+            return bbox
 
         metadata = self.annotation_metadata.get(self.editing_instance_id, {})
         bbox = metadata.get('bbox')
@@ -3766,10 +3915,11 @@ class ImageCanvas(QGraphicsView):
             mask_lookup: Dict mapping instance_id -> (category, mask_array)
         """
         from PyQt6.QtWidgets import QGraphicsPathItem
-        from PyQt6.QtGui import QPainterPath, QPen, QColor
+        from PyQt6.QtGui import QPen, QColor
         
         # Only draw outlines for hive, chamber, and pollen instances
         categories_to_outline = set(CATEGORIES) - {'bee'}
+        paths = {}
         
         for instance_id in instance_ids:
             if instance_id not in mask_lookup:
@@ -3785,62 +3935,19 @@ class ImageCanvas(QGraphicsView):
             if not self.annotation_type_visibility.get(category, True):
                 continue
             
-            # Extract binary mask for this instance
-            bbox = self.get_instance_geometry(instance_id, category).bbox
-            if bbox is None:
+            geometry = self.get_instance_geometry(instance_id, category)
+            if geometry.bbox is None:
                 continue
-            x, y, width, height = bbox
-            binary_mask = (mask_array[y:y + height, x:x + width] == instance_id).astype(np.uint8)
-            
-            # Find contours (both external and internal/holes)
-            contours, hierarchy = cv2.findContours(
-                binary_mask,
-                cv2.RETR_CCOMP,  # Retrieve both external and internal contours
-                cv2.CHAIN_APPROX_SIMPLE,
-                offset=(x, y),
-            )
-            
-            if not contours:
-                continue
-            
-            # Get instance color for outline
-            color = self.mask_colors.get(instance_id, (255, 255, 255))
-            
-            # Create path for all contours (external and internal)
-            path = QPainterPath()
-            
-            if hierarchy is not None:
-                hierarchy = hierarchy[0]  # Reshape from (1, n, 4) to (n, 4)
-                
-                for i, contour in enumerate(contours):
-                    if len(contour) < 3:  # Skip degenerate contours
-                        continue
-                    
-                    # Start at first point
-                    first_point = contour[0][0]
-                    path.moveTo(float(first_point[0]), float(first_point[1]))
-                    
-                    # Draw lines to other points
-                    for point in contour[1:]:
-                        pt = point[0]
-                        path.lineTo(float(pt[0]), float(pt[1]))
-                    
-                    # Close the path
-                    path.closeSubpath()
+            # Tracing a hive mask takes a few milliseconds. The traced path is kept for as long as
+            # the geometry cache keeps this very measurement, which it drops when the mask changes.
+            kept = self._outline_paths.get((category, instance_id))
+            if kept is not None and kept[0] is geometry:
+                path = kept[1]
             else:
-                # No hierarchy, just draw all contours
-                for contour in contours:
-                    if len(contour) < 3:
-                        continue
-                    
-                    first_point = contour[0][0]
-                    path.moveTo(float(first_point[0]), float(first_point[1]))
-                    
-                    for point in contour[1:]:
-                        pt = point[0]
-                        path.lineTo(float(pt[0]), float(pt[1]))
-                    
-                    path.closeSubpath()
+                path = self._trace_outline(mask_array, instance_id, geometry.bbox)
+            paths[(category, instance_id)] = (geometry, path)
+            if path is None:
+                continue
             
             # Create graphics item with contrasting outline
             # Use white outline with black shadow for good visibility
@@ -3855,67 +3962,38 @@ class ImageCanvas(QGraphicsView):
             
             self.scene.addItem(outline_item)
             self.mask_items.append(outline_item)
-    
-    def _update_overlay_region(self, affected_pixels, instance_id):
-        """Incrementally update only the affected region of the visualization
+        self._outline_paths = paths  # instances no longer outlined are forgotten
+
+    @staticmethod
+    def _trace_outline(mask_array, instance_id, bbox):
+        """The outer and inner contours of one instance as a painter path, or None if it has none."""
+        x, y, width, height = bbox
+        binary_mask = (mask_array[y:y + height, x:x + width] == instance_id).astype(np.uint8)
         
-        Args:
-            affected_pixels: Boolean mask of pixels that changed
-            instance_id: ID of instance being drawn, or None to erase (set to background)
-        """
-        if self.combined_mask is None:
-            return
+        # Find contours (both external and internal/holes)
+        contours, _hierarchy = cv2.findContours(
+            binary_mask,
+            cv2.RETR_CCOMP,  # Retrieve both external and internal contours
+            cv2.CHAIN_APPROX_SIMPLE,
+            offset=(x, y),
+        )
+        if not contours:
+            return None
         
-        # Initialize cached overlay if needed
-        if self._cached_overlay is None:
-            self.rebuild_visualizations()
-            return
-        
-        # Update only affected pixels in cached overlay
-        if instance_id is not None:
-            # Drawing: set pixels to instance color
-            category = self.annotation_metadata.get(instance_id, {}).get('category', 'bee')
-            color = self.display_color_for_instance(instance_id, category)
-            alpha = self.mask_opacity
-            self._cached_overlay[affected_pixels] = [color[0], color[1], color[2], alpha]
-        else:
-            # Erasing: set pixels to transparent or underlying instance color
-            # Check what's actually in the combined mask at these positions
-            erase_mask = affected_pixels & (self.combined_mask == 0)
-            self._cached_overlay[erase_mask] = [0, 0, 0, 0]
-            
-            # Update any pixels that now show a different instance
-            reveal_mask = affected_pixels & (self.combined_mask > 0)
-            if np.any(reveal_mask):
-                revealed_ids = np.unique(self.combined_mask[reveal_mask])
-                for revealed_id in revealed_ids:
-                    if revealed_id > 0:
-                        category = self.annotation_metadata.get(int(revealed_id), {}).get('category', 'bee')
-                        color = self.display_color_for_instance(int(revealed_id), category)
-                        alpha = self.mask_opacity
-                        reveal_pixels = reveal_mask & (self.combined_mask == revealed_id)
-                        self._cached_overlay[reveal_pixels] = [color[0], color[1], color[2], alpha]
-        
-        # Update the pixmap from cached overlay
-        h, w = self._cached_overlay.shape[:2]
-        q_image = QImage(self._cached_overlay.data, w, h, w * 4, QImage.Format.Format_RGBA8888)
-        pixmap = QPixmap.fromImage(q_image.copy())  # copy to prevent memory leak
-        
-        # Update existing mask item or create new one
-        if self.mask_items:
-            self.mask_items[0].setPixmap(pixmap)
-        else:
-            mask_item = QGraphicsPixmapItem(pixmap)
-            mask_item.setZValue(1)
-            mask_item.setVisible(self._segmentation_overlays_visible())
-            self.scene.addItem(mask_item)
-            self.mask_items.append(mask_item)
-        
-        # Update selection marker if we modified the selected instance
-        if self.selected_mask_idx > 0 and (instance_id == self.selected_mask_idx or instance_id is None):
-            # Refresh marker for selected instance
-            selected_mask_binary = (self.combined_mask == self.selected_mask_idx).astype(np.uint8) * 255
-            self.add_selection_border(selected_mask_binary)
+        path = QPainterPath()
+        for contour in contours:
+            count = len(contour)
+            if count < 3:  # Skip degenerate contours
+                continue
+            # Move to the first point, line to each of the others, close: the points are copied
+            # into the polygon in one go instead of one call each.
+            polygon = QPolygonF([QPointF()] * count)
+            points = polygon.data()
+            points.setsize(16 * count)  # two doubles per point
+            np.frombuffer(points, dtype=np.float64).reshape(count, 2)[:] = contour.reshape(count, 2)
+            path.addPolygon(polygon)
+            path.closeSubpath()
+        return path
     
     def add_mask_visualization(self, mask, color=None):
         """Add mask visualization overlay
@@ -3951,47 +4029,77 @@ class ImageCanvas(QGraphicsView):
         # Just call rebuild_visualizations to update everything
         self.rebuild_visualizations()
 
-    def _add_instance_label(self, instance_id, category, center_x, center_y, color=None):
-        """Add a compact fixed-size label near an instance centroid."""
-        if not self.is_annotation_instance_visible(instance_id, category):
-            return
+    def _clear_instance_labels(self):
+        for label_item in self.label_items:
+            try:
+                if label_item.scene() == self.scene:
+                    self.scene.removeItem(label_item)
+            except (RuntimeError, AttributeError):
+                # Item already deleted by Qt or invalid
+                pass
+        self.label_items = []
+        self._labels = {}
 
-        if color is None:
-            color = self.display_color_for_instance(instance_id, category)
-
-        label_text = str(instance_id)
+    def _make_instance_label(self, instance_id, color):
+        """A compact fixed-size number label in the instance's colour, not yet placed."""
         text_item = QGraphicsTextItem()
         text_item.setHtml(
             f'<div style="background-color: rgba(0, 0, 0, 175); '
             f'color: rgb(255, 255, 255); '
             f'border: 2px solid rgb({color[0]}, {color[1]}, {color[2]}); '
             f'padding: 2px 5px; font-size: 14px; font-weight: bold;">'
-            f'{label_text}</div>'
+            f'{instance_id}</div>'
         )
         text_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
         text_item.setZValue(155)
-
-        text_rect = text_item.boundingRect()
-        text_item.setPos(
-            float(center_x) + 8.0,
-            float(center_y) - text_rect.height() / 2.0 - 8.0
-        )
         self.scene.addItem(text_item)
-        self.label_items.append(text_item)
+        return text_item
+
+    @staticmethod
+    def _place_instance_label(text_item, center_x, center_y):
+        """Put a label just right of an instance's centroid."""
+        text_item.setPos(float(center_x) + 8.0,
+                         float(center_y) - text_item.boundingRect().height() / 2.0 - 8.0)
 
     def update_instance_labels(self):
-        """Create or update text labels showing instance numbers on the canvas"""
-        for label_item in self.label_items:
-            try:
-                if label_item.scene() == self.scene:
-                    self.scene.removeItem(label_item)
-            except (RuntimeError, AttributeError):
-                pass
-        self.label_items = []
-        
-        if not self.labels_visible:
-            return
+        """Create or update text labels showing instance numbers on the canvas.
 
+        A label that is still wanted in the same place and colour is left as it is, so finishing
+        one bee does not remake (and repaint the view around) the label of every other bee.
+        """
+        wanted = {}  # (instance ID, category) -> (centre x, centre y, colour)
+
+        def want(instance_id, category, center_x, center_y):
+            if self.is_annotation_instance_visible(instance_id, category):
+                color = self.display_color_for_instance(instance_id, category)
+                wanted[(instance_id, category)] = (float(center_x), float(center_y), tuple(color[:3]))
+
+        if self.labels_visible:
+            self._collect_instance_labels(want)
+
+        labels = {}
+        for key, (shown, text_item) in self._labels.items():
+            try:
+                alive = text_item.scene() == self.scene
+            except (RuntimeError, AttributeError):
+                alive = False  # deleted with the scene
+            target = wanted.get(key)
+            if alive and target is not None and target[2] == shown[2]:
+                if target != shown:
+                    self._place_instance_label(text_item, target[0], target[1])
+                labels[key] = (target, text_item)
+            elif alive:
+                self.scene.removeItem(text_item)
+        for key, target in wanted.items():
+            if key not in labels:
+                text_item = self._make_instance_label(key[0], target[2])
+                self._place_instance_label(text_item, target[0], target[1])
+                labels[key] = (target, text_item)
+        self._labels = labels
+        self.label_items = [text_item for _, text_item in labels.values()]
+
+    def _collect_instance_labels(self, want):
+        """Call want(instance ID, category, x, y) for every instance that gets a number label."""
         labeled_keys = set()
 
         if self._segmentation_overlays_visible():
@@ -4018,25 +4126,17 @@ class ImageCanvas(QGraphicsView):
                     if geometry.centroid is None:
                         continue
 
-                    self._add_instance_label(
-                        instance_id,
-                        category,
-                        *geometry.centroid
-                    )
+                    want(instance_id, category, *geometry.centroid)
                     labeled_keys.add((instance_id, category))
 
-            if self.editing_instance_id > 0 and self.editing_mask is not None:
+            if self.editing_instance_id > 0 and self._editing_mask is not None:
                 category = self.editing_instance_category or self.annotation_metadata.get(
                     self.editing_instance_id, {}
                 ).get('category', self.current_annotation_type)
                 if self._is_editing_mask_visible():
                     geometry = self.get_instance_geometry(self.editing_instance_id, category)
                     if geometry.centroid is not None:
-                        self._add_instance_label(
-                            self.editing_instance_id,
-                            category,
-                            *geometry.centroid
-                        )
+                        want(self.editing_instance_id, category, *geometry.centroid)
                         labeled_keys.add((self.editing_instance_id, category))
 
         # If bboxes are visible, use bbox centers for bbox-only instances or for
@@ -4055,12 +4155,7 @@ class ImageCanvas(QGraphicsView):
                         continue
 
                     rect = rect_item.rect()
-                    self._add_instance_label(
-                        instance_id,
-                        category,
-                        rect.center().x(),
-                        rect.center().y()
-                    )
+                    want(instance_id, category, rect.center().x(), rect.center().y())
                     labeled_keys.add((instance_id, category))
 
                 except (RuntimeError, AttributeError):
@@ -4083,14 +4178,7 @@ class ImageCanvas(QGraphicsView):
             self.update_instance_labels()
         else:
             # Hide all labels
-            for label_item in self.label_items:
-                try:
-                    if label_item.scene() == self.scene:
-                        self.scene.removeItem(label_item)
-                except (RuntimeError, AttributeError):
-                    # Item already deleted by Qt or invalid
-                    pass
-            self.label_items = []
+            self._clear_instance_labels()
     
     def toggle_labels(self):
         """Toggle visibility of instance number labels"""
@@ -4283,10 +4371,8 @@ class ImageCanvas(QGraphicsView):
                 delattr(self, mask_attr)
                 setattr(self, mask_attr, None)
         
-        # Clear cached overlay
-        if self._cached_overlay is not None:
-            del self._cached_overlay
-            self._cached_overlay = None
+        # Nothing is shown until the new masks are painted
+        self._hide_overlay()
         
         for item in self.mask_items:
             try:
@@ -4452,16 +4538,16 @@ class ImageCanvas(QGraphicsView):
             
             # Add editing instance ID if currently editing and matches this category
             if (self.editing_instance_id > 0 and 
-                self.editing_mask is not None and 
+                self._editing_mask is not None and 
                 self.annotation_metadata.get(self.editing_instance_id, {}).get('category', 'bee') == category):
                 if self.editing_instance_id not in instance_ids:
                     instance_ids.append(self.editing_instance_id)
             
             for instance_id in instance_ids:
                 # Check if this is the editing instance
-                if instance_id == self.editing_instance_id and self.editing_mask is not None:
+                if instance_id == self.editing_instance_id and self._editing_mask is not None:
                     # Use editing mask
-                    binary_mask = self.editing_mask.copy()
+                    binary_mask = self._editing_mask.copy()
                 else:
                     # Extract binary mask from the appropriate mask array
                     binary_mask = (mask_array == instance_id).astype(np.uint8) * 255
@@ -4513,7 +4599,7 @@ class ImageCanvas(QGraphicsView):
         this takes a few milliseconds where get_annotations takes hundreds for a frame of bees. An
         edit in progress must be committed first.
         """
-        if self.editing_instance_id > 0 and self.editing_mask is not None:
+        if self.editing_instance_id > 0 and self._editing_mask is not None:
             raise ValueError('Commit the edit in progress first')
         self._flush_pending_viz_update()
         categories = set(categories)
@@ -4578,7 +4664,7 @@ class ImageCanvas(QGraphicsView):
         instance_ids_set.update(self.annotation_metadata.keys())
         
         # 3. Add editing instance if currently in editing mode
-        if self.editing_instance_id > 0 and self.editing_mask is not None:
+        if self.editing_instance_id > 0 and self._editing_mask is not None:
             instance_ids_set.add(self.editing_instance_id)
         
         # Cache and return sorted list
@@ -4672,9 +4758,7 @@ class ImageCanvas(QGraphicsView):
         self._cached_instance_ids = None
         self._geometry_cache.invalidate_instances(category, (old_id, new_id))
         self._combined_mask_dirty = True
-        if self._cached_overlay is not None:
-            del self._cached_overlay
-            self._cached_overlay = None
+        self._overlay_current = False
         
         # Update selection if needed
         if self.selected_mask_idx == old_id:
@@ -4940,7 +5024,7 @@ class ImageCanvas(QGraphicsView):
 
         if (self.editing_instance_id == instance_id and
             self.editing_instance_category == category and
-            self.editing_mask is not None):
+            self._editing_mask is not None):
             return
 
         # Commit any previous edits
@@ -4966,20 +5050,17 @@ class ImageCanvas(QGraphicsView):
         self.editing_mask = np.zeros((h, w), dtype=np.uint8)
         self._remove_instance_from_other_category_masks(instance_id, category)
         
-        # Check if this instance exists in mask_array or is bbox-only
-        self._editing_started_with_pixels = bool(np.any(mask_array == instance_id))
-        if self._editing_started_with_pixels:
-            # Instance has segmentation - extract it
-            instance_pixels = mask_array == instance_id
-            self.editing_mask[instance_pixels] = 255
-            mask_array[instance_pixels] = 0
-            self._geometry_cache.invalidate_instances(category, (instance_id,))
-            # Mark combined mask cache as dirty
-            self._combined_mask_dirty = True
-        else:
-            # Instance is bbox-only or new - start with empty editing mask
-            # User will draw segmentation with brush or SAM2
-            pass
+        # Move the instance's pixels to the edit buffer. They all lie inside its bounding box, which
+        # the geometry cache knows; a bbox-only or new instance has none, and starts empty for the
+        # user to draw with the brush or SAM2.
+        bbox = self._geometry_cache.geometry(category, mask_array, instance_id).bbox
+        self._editing_started_with_pixels = bbox is not None
+        if bbox is not None:
+            x, y, width, height = bbox
+            region = np.s_[y:y + height, x:x + width]
+            self._editing_mask[region][mask_array[region] == instance_id] = 255
+            self._edit_buffer_changed()
+            self._erase_stored_instance(category, mask_array, instance_id)
         
         self.editing_instance_id = instance_id
         self.editing_instance_category = category
@@ -4995,8 +5076,8 @@ class ImageCanvas(QGraphicsView):
             self.annotation_metadata[instance_id] = {}
         self.annotation_metadata[instance_id]['category'] = category
         
-        # Rebuild base visualization (without the editing instance)
-        self.rebuild_visualizations()
+        # Redraw the base visualization where this instance (and one just committed) was
+        self._redraw_changed_instances()
         
         # Show editing mask on top
         self._update_editing_visualization(update_labels=False)
@@ -5028,11 +5109,13 @@ class ImageCanvas(QGraphicsView):
         if not rebuild:
             self._dirty_region = None
         
-        if self.editing_instance_id <= 0 or self.editing_mask is None:
+        if self.editing_instance_id <= 0 or self._editing_mask is None:
             return
         
-        # Check if editing mask is empty (no pixels drawn)
-        has_pixels = np.any(self.editing_mask > 0)
+        # Check if editing mask is empty (no pixels drawn). Everything below works inside the
+        # rectangle around its pixels instead of on the whole frame.
+        edit_x, edit_y, edit_width, edit_height = self._edit_bbox() or (0, 0, 0, 0)
+        has_pixels = edit_width > 0 and edit_height > 0
         
         if not has_pixels:
             instance_id = self.editing_instance_id
@@ -5051,29 +5134,12 @@ class ImageCanvas(QGraphicsView):
             self.editing_instance_category = None
             self._editing_started_with_pixels = False
             
-            # Clear editing overlay cache
-            if self._editing_overlay_cache is not None:
-                del self._editing_overlay_cache
-                self._editing_overlay_cache = None
-            
             # Remove editing visualization
-            if self.editing_mask_item:
-                try:
-                    if self.editing_mask_item.scene() == self.scene:
-                        self.scene.removeItem(self.editing_mask_item)
-                except (RuntimeError, AttributeError):
-                    # Item already deleted by Qt or invalid
-                    pass
-                try:
-                    self.editing_mask_item.setPixmap(None)
-                except:
-                    pass
-                del self.editing_mask_item
-                self.editing_mask_item = None
+            self._end_edit_overlay()
             
-            # Rebuild visualization to restore bbox-only instances
+            # Redraw to restore bbox-only instances
             if rebuild:
-                self.rebuild_visualizations()
+                self._redraw_changed_instances()
             self._clear_brush_history()
             return
         
@@ -5094,10 +5160,14 @@ class ImageCanvas(QGraphicsView):
             self._set_mask_array_by_category(category, mask_array)
 
         # Merge editing mask back into appropriate mask array
-        editing_pixels = self.editing_mask > 0
-        affected_ids = set(np.unique(mask_array[editing_pixels])) | {self.editing_instance_id}
-        mask_array[editing_pixels] = self.editing_instance_id
-        self._geometry_cache.invalidate_instances(category, affected_ids)
+        edit_box = (edit_x, edit_y, edit_width, edit_height)
+        region = np.s_[edit_y:edit_y + edit_height, edit_x:edit_x + edit_width]
+        editing_pixels = self._editing_mask[region] > 0
+        stored = mask_array[region]
+        affected_ids = set(np.unique(stored[editing_pixels]).tolist()) | {self.editing_instance_id}
+        stored[editing_pixels] = self.editing_instance_id
+        self._geometry_cache.invalidate_instances(category, affected_ids, region=edit_box)
+        self._stale_overlay_regions.append(edit_box)
         
         # Mark combined mask cache as dirty
         self._combined_mask_dirty = True
@@ -5117,59 +5187,27 @@ class ImageCanvas(QGraphicsView):
                 del self.annotation_metadata[self.editing_instance_id]['bbox_only']
         
         # Clear editing state and free memory
-        old_editing_mask = self.editing_mask
+        old_editing_mask = self._editing_mask
         self.editing_mask = None
         self.editing_instance_id = -1
         self.editing_instance_category = None
         self._editing_started_with_pixels = False
         del old_editing_mask
         
-        # Clear editing overlay cache
-        if self._editing_overlay_cache is not None:
-            del self._editing_overlay_cache
-            self._editing_overlay_cache = None
-        
         # Remove editing visualization
-        if self.editing_mask_item:
-            try:
-                if self.editing_mask_item.scene() == self.scene:
-                    self.scene.removeItem(self.editing_mask_item)
-            except (RuntimeError, AttributeError):
-                # Item already deleted by Qt or invalid
-                pass
-            try:
-                self.editing_mask_item.setPixmap(None)
-            except:
-                pass
-            del self.editing_mask_item
-            self.editing_mask_item = None
+        self._end_edit_overlay()
         
-        # Rebuild full visualization
+        # Redraw where the committed mask is
         if rebuild:
-            self.rebuild_visualizations()
+            self._redraw_changed_instances()
         self._clear_brush_history()
         
         self.annotation_changed.emit()
     
     def _remove_editing_items(self):
-        """Remove transient editing overlay items from the scene."""
-        for attr_name in ('editing_mask_item', 'editing_bbox_item'):
-            item = getattr(self, attr_name, None)
-            if item:
-                try:
-                    if item.scene() == self.scene:
-                        self.scene.removeItem(item)
-                except (RuntimeError, AttributeError):
-                    pass
-                try:
-                    item.setPixmap(None)
-                except Exception:
-                    pass
-                setattr(self, attr_name, None)
-
-        if self._editing_overlay_cache is not None:
-            del self._editing_overlay_cache
-            self._editing_overlay_cache = None
+        """Remove the transient editing overlay and box from view."""
+        self._end_edit_overlay()
+        self._remove_editing_bbox_item()
 
     def delete_instance(self, instance_id, category=None, rebuild=True, emit_changed=True):
         """Delete one instance from masks, metadata, bboxes, and edit state."""
@@ -5196,9 +5234,8 @@ class ImageCanvas(QGraphicsView):
 
         for _mask_category, mask_attr in MASK_ATTRIBUTES:
             mask_array = getattr(self, mask_attr, None)
-            if mask_array is not None and np.any(mask_array == instance_id):
-                mask_array[mask_array == instance_id] = 0
-                self._geometry_cache.invalidate_instances(_mask_category, (instance_id,))
+            if mask_array is not None and self._erase_stored_instance(
+                    _mask_category, mask_array, instance_id) is not None:
                 changed = True
 
         if instance_id in self.annotation_metadata:
@@ -5256,52 +5293,92 @@ class ImageCanvas(QGraphicsView):
         self._cached_instance_ids = None
 
         if rebuild:
-            self.rebuild_visualizations()
+            self._redraw_changed_instances()
         if emit_changed and changed:
             self.annotation_changed.emit()
 
         return changed
 
-    def _update_editing_visualization(self, update_labels=True):
-        """Update visualization of the editing mask
-        
-        Shows the editing mask as an overlay on top of other instances.
-        Rebuilds the entire overlay - use for initialization or major changes.
-        """
-        if self.editing_mask is None or self.editing_instance_id <= 0:
+    @property
+    def editing_mask_item(self):
+        """The layer picturing the edit buffer, or None while there is no edit to picture."""
+        overlay = self.edit_overlay
+        if not self._edit_overlay_shows or overlay is None or sip.isdeleted(overlay):
+            return None
+        return overlay
+
+    def edit_overlay_pixels(self):
+        """The colours shown for the instance being edited, or None when none is pictured: an
+        H x W array of premultiplied ARGB values (gui.mask_overlay.premultiplied_argb)."""
+        item = self.editing_mask_item
+        return None if item is None else item.pixels
+
+    def _detach_edit_overlay(self):
+        """Take the edit layer out of the scene, which deletes the items it owns when cleared."""
+        self._edit_overlay_shows = False
+        overlay = self.edit_overlay
+        if overlay is None:
             return
-        
-        # Remove previous editing visualization
-        if self.editing_mask_item:
-            try:
-                if self.editing_mask_item.scene() == self.scene:
-                    self.scene.removeItem(self.editing_mask_item)
-            except (RuntimeError, AttributeError):
-                # Item already deleted by Qt or invalid
-                pass
-            self.editing_mask_item = None
-        
-        # Create or rebuild cached overlay for editing mask
-        h, w = self.editing_mask.shape
-        
-        # Get color for this instance
+        if sip.isdeleted(overlay):
+            self.edit_overlay = None
+        elif overlay.scene() is not None:
+            overlay.scene().removeItem(overlay)
+
+    def _end_edit_overlay(self):
+        """The edit is over: its layer shows nothing until the next one is painted into it."""
+        self._edit_overlay_shows = False
+        overlay = self.edit_overlay
+        if overlay is None:
+            return
+        if sip.isdeleted(overlay):
+            self.edit_overlay = None
+        else:
+            overlay.setVisible(False)
+
+    def _edit_colour_value(self):
         category = self.editing_instance_category or self.annotation_metadata.get(
             self.editing_instance_id, {}
         ).get('category', self.current_annotation_type)
         color = self.display_color_for_instance(self.editing_instance_id, category)
+        return premultiplied_argb(color, min(max(int(self.mask_opacity), 0), 255))
+
+    def _update_editing_visualization(self, update_labels=True):
+        """Update visualization of the editing mask
         
-        # Create full overlay and cache it
-        self._editing_overlay_cache = np.zeros((h, w, 4), dtype=np.uint8)
-        mask_pixels = self.editing_mask > 0
-        alpha = min(self.mask_opacity, 255)
-        self._editing_overlay_cache[mask_pixels] = [color[0], color[1], color[2], alpha]
+        Shows the editing mask as an overlay on top of other instances.
+        Paints the whole mask again - use for initialization or major changes.
+        """
+        if self._editing_mask is None or self.editing_instance_id <= 0:
+            return
         
-        self._refresh_editing_pixmap()
+        h, w = self._editing_mask.shape
+        overlay = self.edit_overlay
+        if overlay is None or sip.isdeleted(overlay) or overlay.frame_shape != (h, w):
+            if overlay is not None and not sip.isdeleted(overlay) and overlay.scene() is not None:
+                overlay.scene().removeItem(overlay)
+            # Over keypoint lines (125) and under keypoint markers (126), as the pixmap this
+            # replaces was when an edit began. That one sat at 125 too, so the lines moved above it
+            # whenever they were next redrawn; now the order no longer depends on what was drawn last.
+            overlay = self.edit_overlay = MaskOverlayItem(h, w, z=125.5)
+        if overlay.scene() is not self.scene:
+            self.scene.addItem(overlay)
+
+        # Wipe what the last edit left, then colour inside the rectangle around this mask. Nothing
+        # outside it is read or written.
+        overlay.clear()
+        bbox = self._edit_bbox()
+        if bbox is not None:
+            x, y, width, height = bbox
+            overlay.paint_where(x, y, x + width, y + height,
+                                self._editing_mask[y:y + height, x:x + width] > 0,
+                                self._edit_colour_value())
+        self._edit_overlay_shows = True
+        overlay.setVisible(self._is_editing_mask_visible())
         self._draw_or_update_editing_bbox()
         
         # Update selection border for editing mask (skip if actively drawing)
         if not self._is_actively_drawing and self.selected_mask_idx == self.editing_instance_id:
-            self.add_selection_border(self.editing_mask)
+            self.add_selection_border(None, centroid=self._edit_geometry().centroid)
             if update_labels:
                 self.update_instance_labels()
 
@@ -5317,33 +5394,11 @@ class ImageCanvas(QGraphicsView):
             self.is_annotation_instance_visible(self.editing_instance_id, category)
         )
 
-    def _refresh_editing_pixmap(self):
-        """Upload only the active mask's extent, retaining source-image coordinates.
-
-        The full RGBA cache supports exact incremental edits, but uploading its
-        transparent margins on every stroke copied ~49 MB for a 2021 frame.
-        Recompute the extent after erasing too, so old edges never remain visible.
-        """
-        x, y, width, height = cv2.boundingRect(self.editing_mask)
-        if width == 0 or height == 0:
-            x, y, width, height = 0, 0, 1, 1
-        region = np.ascontiguousarray(self._editing_overlay_cache[y:y + height, x:x + width])
-        q_image = QImage(region.data, width, height, region.strides[0], QImage.Format.Format_RGBA8888)
-        # Give Qt owned pixels before this temporary cropped array is released.
-        pixmap = QPixmap.fromImage(q_image.copy())
-        if self.editing_mask_item is None:
-            self.editing_mask_item = QGraphicsPixmapItem()
-            self.scene.addItem(self.editing_mask_item)
-        self.editing_mask_item.setPixmap(pixmap)
-        self.editing_mask_item.setOffset(x, y)
-        self.editing_mask_item.setZValue(125)
-        self.editing_mask_item.setVisible(self._is_editing_mask_visible())
-
     def _sync_editing_mask_visibility(self):
         """Apply current global/class/instance visibility to the editing overlay."""
-        if self.editing_mask_item:
-            self.editing_mask_item.setZValue(125)
-            self.editing_mask_item.setVisible(self._is_editing_mask_visible())
+        item = self.editing_mask_item
+        if item is not None:
+            item.setVisible(self._is_editing_mask_visible())
         self._sync_editing_bbox_visibility()
     
     def _flush_pending_viz_update(self):
@@ -5355,37 +5410,34 @@ class ImageCanvas(QGraphicsView):
     def _update_editing_visualization_incremental(self, affected_pixels=None, *, bounds=None):
         """Update only the affected region of the editing visualization
         
-        Much faster than full rebuild - updates only changed pixels.
+        Much faster than a full repaint: only the rectangle that changed is coloured again, from
+        the edit buffer itself.
         
         Args:
             affected_pixels: Boolean mask for fill/subtract operations
             bounds: Small source-image rectangle for batched brush/eraser strokes
         """
-        if self.editing_mask is None or self.editing_instance_id <= 0:
+        if self._editing_mask is None or self.editing_instance_id <= 0:
             return
         
-        # Initialize cache if needed
-        if self._editing_overlay_cache is None:
+        overlay = self.editing_mask_item
+        if overlay is None or overlay.frame_shape != self._editing_mask.shape:
             self._update_editing_visualization()
             return
         
-        # Get color for this instance
-        color = self.display_color_for_instance(self.editing_instance_id, self.editing_instance_category)
-        alpha = min(self.mask_opacity, 255)
+        if bounds is None:
+            # Fill and subtract say which pixels changed with a whole-frame array.
+            changed = affected_pixels if affected_pixels.dtype == np.uint8 else (
+                np.ascontiguousarray(affected_pixels).view(np.uint8)
+                if affected_pixels.dtype == np.bool_ else (affected_pixels != 0).astype(np.uint8))
+            x, y, width, height = cv2.boundingRect(changed)
+            bounds = (x, y, x + width, y + height)
+        left, top, right, bottom = bounds
+        if right > left and bottom > top:
+            overlay.set_rectangle(left, top, right, bottom,
+                                  self._editing_mask[top:bottom, left:right] > 0,
+                                  self._edit_colour_value())
         
-        if bounds is not None:
-            left, top, right, bottom = bounds
-            overlay = self._editing_overlay_cache[top:bottom, left:right]
-            brush_pixels = self.editing_mask[top:bottom, left:right] > 0
-            overlay[:] = 0
-            overlay[brush_pixels] = [color[0], color[1], color[2], alpha]
-        else:
-            brush_pixels = affected_pixels & (self.editing_mask > 0)
-            eraser_pixels = affected_pixels & (self.editing_mask == 0)
-            self._editing_overlay_cache[brush_pixels] = [color[0], color[1], color[2], alpha]
-            self._editing_overlay_cache[eraser_pixels] = [0, 0, 0, 0]
-        
-        self._refresh_editing_pixmap()
         self._draw_or_update_editing_bbox()
         self._sync_editing_mask_visibility()
     
@@ -5404,7 +5456,7 @@ class ImageCanvas(QGraphicsView):
             self._viz_update_timer.stop()
             self._flush_pending_viz_update()
 
-        if self.editing_mask is None or self.editing_instance_id <= 0:
+        if self._editing_mask is None or self.editing_instance_id <= 0:
             print("Undo skipped: no active brush-edit instance.")
             return
         if not self.brush_undo_stack:
@@ -5427,7 +5479,7 @@ class ImageCanvas(QGraphicsView):
             self._viz_update_timer.stop()
             self._flush_pending_viz_update()
 
-        if self.editing_mask is None or self.editing_instance_id <= 0:
+        if self._editing_mask is None or self.editing_instance_id <= 0:
             print("Redo skipped: no active brush-edit instance.")
             return
         if not self.brush_redo_stack:
@@ -5600,7 +5652,8 @@ class ImageCanvas(QGraphicsView):
         if not show_bboxes:
             self._deselect_bbox()
 
-        self.rebuild_visualizations()
+        # Switching a layer changes no mask colour: the overlay is shown or hidden as it is.
+        self._redraw_changed_instances()
 
         if segmentation_changed:
             self.masks_visibility_changed.emit(show_segmentations)

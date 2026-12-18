@@ -18,6 +18,7 @@ import colorsys
 from core.instance_colors import (BEE_PALETTE, MIN_SATURATION, MIN_VALUE, contrasting_instance_colors,
                                   neighboring_boxes, random_vivid_color, vivid_color)
 from gui.canvas import ImageCanvas
+from gui.mask_overlay import premultiplied_argb
 from gui.toolbar import AnnotationToolbar
 
 
@@ -127,10 +128,11 @@ class CanvasColorTests(unittest.TestCase):
 
         # Qt normalizes rich-text CSS when reading toHtml back.
         with patch.object(QGraphicsTextItem, 'setHtml', record_html):
+            c._clear_instance_labels()  # unchanged labels are kept, not written again
             c.update_instance_labels()
         for iid, x in ((1, 25), (2, 60)):
             color = c.display_color_for_instance(iid, 'bee')
-            self.assertEqual(tuple(c._cached_overlay[45, x]), (*color, c.mask_opacity))
+            self.assertEqual(int(c.overlay_pixels()[45, x]), premultiplied_argb(color, c.mask_opacity))
             self.assertEqual(c.bbox_items_map[iid].pen().color().getRgb()[:3], color)
             self.assertTrue(any(f'rgb({color[0]}, {color[1]}, {color[2]})' in text for text in labels))
 
@@ -171,8 +173,8 @@ class CanvasColorTests(unittest.TestCase):
         for enabled in (False, True):
             c.set_distinct_bee_colors(enabled)
             color = c.display_color_for_instance(1)
-            pixels = c._editing_overlay_cache[c.editing_mask > 0]
-            self.assertTrue(np.all(pixels == (*color, c.mask_opacity)))
+            pixels = c.edit_overlay_pixels()[c.editing_mask > 0]
+            self.assertTrue(np.all(pixels == premultiplied_argb(color, c.mask_opacity)))
             self.assertEqual(c.editing_bbox_item.pen().color().getRgb()[:3], color)
             c.refresh_bee_colors()
         np.testing.assert_array_equal(c.bee_mask, original[0])
@@ -300,8 +302,8 @@ class CanvasColorTests(unittest.TestCase):
         c.mouseReleaseEvent(event)
         self.assertIn(5, c._bee_display_colors)
         self.assertEqual({i: c._bee_display_colors[i] for i in colors}, colors)
-        pixels = c._editing_overlay_cache[c.editing_mask > 0]
-        self.assertTrue(np.all(pixels == (*c.display_color_for_instance(5), c.mask_opacity)))
+        pixels = c.edit_overlay_pixels()[c.editing_mask > 0]
+        self.assertTrue(np.all(pixels == premultiplied_argb(c.display_color_for_instance(5), c.mask_opacity)))
 
     def test_toolbar_controls(self):
         c = self.canvas()

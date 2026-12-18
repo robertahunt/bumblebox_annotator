@@ -1,4 +1,4 @@
-"""Display-only isolation and exact positioning of cropped editing overlays."""
+"""Display-only isolation and exact positioning of the editing overlay."""
 import copy
 import os
 import unittest
@@ -7,9 +7,10 @@ from unittest.mock import patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import numpy as np
 from PyQt6.QtCore import QPoint, QPointF, Qt
-from PyQt6.QtGui import QImage
+from PyQt6.QtCore import QRectF
 from PyQt6.QtWidgets import QApplication, QMenu
 from gui.canvas import ImageCanvas
+from gui.mask_overlay import MaskOverlayItem
 
 
 class FocalBeeTests(unittest.TestCase):
@@ -120,17 +121,11 @@ class FocalBeeTests(unittest.TestCase):
         self.assertTrue(all(sidebar.item(i).checkState() == Qt.CheckState.Checked for i in range(3)))
 
     def assert_overlay_matches_mask(self, c):
-        item = c.editing_mask_item
-        image = item.pixmap().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
-        pixels = np.frombuffer(image.bits().asstring(image.sizeInBytes()), np.uint8)
-        pixels = pixels.reshape(image.height(), image.bytesPerLine())[:, :image.width()*4]
-        alpha = pixels.reshape(image.height(), image.width(), 4)[:, :, 3]
-        actual = np.zeros(c.editing_mask.shape, bool)
-        x, y = int(item.offset().x()), int(item.offset().y())
-        actual[y:y + image.height(), x:x + image.width()] = alpha > 0
-        np.testing.assert_array_equal(actual, c.editing_mask > 0)
+        # The layer's pixels are what Qt draws: coloured exactly where the edit buffer is set.
+        np.testing.assert_array_equal(c.edit_overlay_pixels() != 0, c.editing_mask > 0)
+        self.assertIs(c.editing_mask_item.scene(), c.scene)
 
-    def test_cropped_overlay_tracks_growth_erasure_undo_and_empty_mask(self):
+    def test_overlay_tracks_growth_erasure_undo_and_empty_mask(self):
         c = self.make_canvas()
         self.assert_overlay_matches_mask(c)
         c._begin_brush_history_step()
@@ -149,16 +144,25 @@ class FocalBeeTests(unittest.TestCase):
         c._viz_update_timer.stop()
         c._flush_pending_viz_update()
         self.assert_overlay_matches_mask(c)
-        self.assertEqual(c.editing_mask_item.pixmap().width(), 1)
+        self.assertFalse(c.edit_overlay_pixels().any())  # everything erased
 
-    def test_small_bee_does_not_upload_full_resolution_transparent_margins(self):
+    def test_a_stroke_redraws_only_the_rectangle_it_touched(self):
         c = self.make_canvas((3040, 4056))
-        c.draw_on_mask(QPointF(40, 45), QPointF(45, 50))
-        c._viz_update_timer.stop()
-        c._flush_pending_viz_update()
-        p = c.editing_mask_item.pixmap()
-        self.assertLess(p.width() * p.height(), 10000)
-        self.assertEqual((int(c.editing_mask_item.offset().x()), int(c.editing_mask_item.offset().y())), (30, 40))
+        layer = c.editing_mask_item
+        pixels_before = c.edit_overlay_pixels()
+        redrawn = []
+        with patch.object(MaskOverlayItem, 'update', lambda item, *rect: redrawn.append(rect)), \
+                patch.object(MaskOverlayItem, 'clear', side_effect=AssertionError('repainted the whole mask')):
+            c.draw_on_mask(QPointF(40, 45), QPointF(45, 50))
+            c._viz_update_timer.stop()
+            c._flush_pending_viz_update()
+        self.assertIs(c.editing_mask_item, layer)  # the same layer and array, changed in place
+        self.assertIs(c.edit_overlay_pixels(), pixels_before)
+        self.assertTrue(redrawn)
+        for rect in redrawn:
+            self.assertEqual(len(rect), 1)  # a rectangle, never the whole layer
+            self.assertLess(rect[0].width() * rect[0].height(), 10000)
+            self.assertTrue(QRectF(20, 25, 60, 60).contains(rect[0]))
         self.assert_overlay_matches_mask(c)
 
 

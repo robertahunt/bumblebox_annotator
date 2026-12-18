@@ -6298,14 +6298,9 @@ class MainWindow(QMainWindow):
         if tool_name in ['brush', 'eraser'] and self.canvas.selected_mask_idx > 0:
             # Check if instance has segmentation
             selected_category = self.canvas.selected_instance_category
-            mask_array, _ = self.canvas._get_mask_array_for_instance(
-                self.canvas.selected_mask_idx,
-                selected_category
-            )
-            has_segmentation = (
-                mask_array is not None and
-                np.any(mask_array == self.canvas.selected_mask_idx)
-            )
+            # Its cached measurements say whether it has pixels; no need to read the frame for it.
+            has_segmentation = self.canvas.get_instance_geometry(
+                self.canvas.selected_mask_idx, selected_category).area > 0
             if has_segmentation:
                 self.canvas.start_editing_instance(
                     self.canvas.selected_mask_idx,

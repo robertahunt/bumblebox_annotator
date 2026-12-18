@@ -162,11 +162,11 @@ class EditingToolTests(unittest.TestCase):
                     canvas._viz_update_timer.stop()
                     canvas._flush_pending_viz_update()
                     self.assertIsNone(canvas._dirty_region)
-                    actual = canvas._editing_overlay_cache.copy()
-                    pixmap = canvas.editing_mask_item.pixmap().toImage()
+                    # What the strokes left, piece by piece, is what painting the whole mask gives.
+                    actual = canvas.edit_overlay_pixels().copy()
                     canvas._update_editing_visualization()
-                    np.testing.assert_array_equal(actual, canvas._editing_overlay_cache)
-                    self.assertEqual(pixmap, canvas.editing_mask_item.pixmap().toImage())
+                    np.testing.assert_array_equal(actual, canvas.edit_overlay_pixels())
+                    np.testing.assert_array_equal(actual != 0, canvas.editing_mask > 0)
                     self.assertEqual(canvas.editing_mask[50, 50], initial)
                     canvas.close()
 
