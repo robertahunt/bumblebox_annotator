@@ -549,6 +549,101 @@ class KeypointCanvasTests(unittest.TestCase):
         self.assertEqual(sorted(canvas.annotation_metadata[1]['keypoints']), ['head', 'left_front_tarsus_tip'])
 
 
+def keypoint_block(top, bottom, left, right, shape=(120, 160)):
+    mask = np.zeros(shape, np.uint8)
+    mask[top:bottom, left:right] = 255
+    return mask
+
+
+class KeypointRedrawTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def canvas(self):
+        from gui.canvas import ImageCanvas
+        canvas = ImageCanvas()
+        canvas.resize(400, 300)
+        self.addCleanup(canvas.close)
+        canvas.load_image(np.zeros((120, 160, 3), np.uint8))
+        canvas.set_annotations([
+            dict(mask_id=1, category='bee', mask=keypoint_block(10, 40, 10, 50),
+                 keypoints={'head': [15, 15, 2], 'thorax': [25, 25, 2], 'abdomen_tip': [40, 35, 1]}),
+            dict(mask_id=2, category='bee', mask=keypoint_block(60, 100, 60, 120),
+                 keypoints={'head': [70, 70, 2], 'thorax': [90, 80, 2]}),
+            dict(mask_id=3, category='bee', mask=keypoint_block(100, 115, 5, 30)),
+        ])
+        canvas.keypoint_layer.set_config(BODY)
+        return canvas
+
+    def items(self, layer, instance_id):
+        return list(layer._drawn[instance_id][1])
+
+    def test_only_the_instance_whose_keypoints_changed_gets_new_items(self):
+        canvas = self.canvas()
+        layer = canvas.keypoint_layer
+        self.assertEqual({i: len(self.items(layer, i)) for i in layer._drawn}, {1: 5, 2: 3})
+        self.assertEqual(len(layer.items), 8)
+        one, two = self.items(layer, 1), self.items(layer, 2)
+        layer.redraw()
+        canvas.rebuild_visualizations()
+        self.assertEqual((self.items(layer, 1), self.items(layer, 2)), (one, two))
+        layer.place(2, 'abdomen_tip', 110, 95)
+        self.assertEqual(self.items(layer, 1), one)
+        self.assertEqual(len(self.items(layer, 2)), 5)
+        self.assertTrue(all(item.scene() is None for item in two))  # the old ones left the scene
+        self.assertEqual(len(layer.items), 10)
+        # Becoming the current bee changes how a bee is drawn; the other stays.
+        two = self.items(layer, 2)
+        layer.set_target(1, select=False)
+        self.assertNotEqual(self.items(layer, 1), one)
+        self.assertEqual(self.items(layer, 2), two)
+
+    def test_editing_a_mask_leaves_every_keypoint_item_alone(self):
+        canvas = self.canvas()
+        layer = canvas.keypoint_layer
+        before = list(layer.items)
+        canvas.start_editing_instance(3, category='bee')
+        canvas.commit_editing()
+        canvas.start_editing_instance(1, category='bee')
+        canvas.editing_mask[10:40, 50:60] = 255
+        canvas.commit_editing()
+        self.assertEqual(layer.items, before)
+        canvas.delete_instance(2, category='bee')
+        self.assertEqual(set(layer._drawn), {1})
+        self.assertEqual(len(layer.items), 5)
+
+    def test_hidden_keypoints_keep_their_items_and_come_back_as_they_were(self):
+        canvas = self.canvas()
+        layer = canvas.keypoint_layer
+        before = list(layer.items)
+        canvas.toggle_annotation_overlays()  # Space
+        self.assertEqual(layer.items, [])
+        self.assertTrue(all(item.scene() is canvas.scene and not item.isVisible() for item in before))
+        canvas.annotation_metadata[2]['keypoints']['head'] = [72, 71, 2]  # changed while hidden
+        canvas.toggle_annotation_overlays()
+        self.assertEqual(self.items(layer, 1), before[:5])
+        self.assertTrue(all(item.isVisible() for item in layer.items))
+        self.assertNotEqual(self.items(layer, 2), before[5:])
+        self.assertEqual(self.items(layer, 2)[1].pos(), QPointF(72, 71))
+        layer.set_visible(False)
+        self.assertEqual(layer.items, [])
+        layer.set_visible(True)
+        self.assertEqual(len(layer.items), 8)
+        layer.set_config(None)
+        self.assertEqual((layer.items, layer._drawn), ([], {}))
+        self.assertTrue(all(item.scene() is None for item in before[:5]))
+
+    def test_a_new_frame_makes_the_items_again(self):
+        canvas = self.canvas()
+        layer = canvas.keypoint_layer
+        annotations = canvas.get_annotations()
+        canvas.load_image(np.zeros((120, 160, 3), np.uint8))  # clears the scene, deleting the items
+        canvas.set_annotations(annotations)
+        self.assertEqual(len(layer.items), 8)
+        self.assertTrue(all(item.scene() is canvas.scene for item in layer.items))
+
+
 class KeypointToolbarTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

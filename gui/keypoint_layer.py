@@ -22,6 +22,7 @@ placement or skip, N skips the current keypoint, H toggles "place as hidden".
 Undo/redo (``undo()``/``redo()``) cover keypoint edits on the current frame.
 """
 
+from PyQt6 import sip
 from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QBrush, QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QMenu
@@ -92,6 +93,10 @@ class KeypointLayer(QObject):
         self.skipped = set()
         self.last_skipped = None
         self.items = []
+        # {instance id: (what was drawn, its scene items)}; redraw() leaves an entry alone while
+        # what would be drawn for that instance is the same.
+        self._drawn = {}
+        self._items_hidden = False
         self.undo_stack = []
         self.redo_stack = []
         self._drag = None
@@ -109,6 +114,7 @@ class KeypointLayer(QObject):
 
     def set_config(self, config):
         """Turn the layer on with a ``KeypointConfig``, or off with None."""
+        self.clear_items()  # colours and edges come from the configuration: draw all of it again
         self.config = config
         self._drag = None
         self._hover = None
@@ -631,63 +637,111 @@ class KeypointLayer(QObject):
 
     # ----- drawing -----------------------------------------------------------------
     def clear_items(self):
+        for _, items in self._drawn.values():
+            self._remove(items)
+        self._remove(self.items)
+        self.items = []
+        self._drawn = {}
+        self._items_hidden = False
+
+    def _remove(self, items):
         scene = self.canvas.scene
-        for item in self.items:
+        for item in items:
             try:
                 if item.scene() is scene:
                     scene.removeItem(item)
             except RuntimeError:
                 pass  # already deleted with the scene
-        self.items = []
 
     def forget_items(self):
         """Drop references after the scene was cleared elsewhere."""
         self.items = []
+        self._drawn = {}
+        self._items_hidden = False
 
     def redraw(self):
         self._draw_items()
         if self._drag is None:
             self.state_changed.emit()  # e.g. counts after a frame load; not while dragging
 
+    def _set_items_hidden(self, hidden):
+        """Hide or show the items already made, without making them again."""
+        if hidden != self._items_hidden:
+            self._items_hidden = hidden
+            for _, items in self._drawn.values():
+                for item in items:
+                    try:
+                        item.setVisible(not hidden)
+                    except RuntimeError:
+                        pass  # deleted with the scene; _draw_items makes it again
+
     def _draw_items(self):
-        self.clear_items()
-        if not (self.enabled and self._overlays_shown()):
+        """Bring the scene's keypoint items in line with the keypoints.
+
+        Only instances whose points, colour or being-the-current-bee changed get new items. Making
+        all of them again took about 9 ms on a frame of 30 labelled bees (1,400 items), on every
+        mouse move of a drag and on every click that redraws the masks. While keypoints are
+        switched off the items are hidden, not removed, so switching them back on is as cheap.
+        """
+        if not self.enabled:
+            self.clear_items()
             return
+        if not self._overlays_shown():
+            self._set_items_hidden(True)
+            self.items = []  # nothing is on show
+            return
+        self._set_items_hidden(False)
         instances = self._visible_instances()
-        if not instances:
-            return
-        scene = self.canvas.scene
-        r = self.RADIUS_PX
-        index = {name: i for i, name in enumerate(self.names)}
+        for instance_id in [i for i in self._drawn if i not in instances]:
+            self._remove(self._drawn.pop(instance_id)[1])
         for instance_id, points in instances.items():
             is_target = instance_id == self.target_id
             rgb = self.canvas.display_color_for_instance(instance_id, self.config.category)
-            edge_pen = QPen(QColor(*rgb[:3]) if rgb else QColor(255, 255, 255))
-            edge_pen.setCosmetic(True)
-            edge_pen.setWidthF(2.5 if is_target else 1.6)
-            for a, b in self.config.edges:
-                if a in points and b in points:
-                    line = QGraphicsLineItem(points[a][0], points[a][1], points[b][0], points[b][1])
-                    line.setPen(edge_pen)
-                    line.setZValue(Z_EDGE)
-                    scene.addItem(line)
-                    self.items.append(line)
-            for name, (x, y, v) in points.items():
-                color = QColor(*keypoint_color(name, index.get(name, len(index))))
-                item = QGraphicsEllipseItem(QRectF(-r, -r, 2 * r, 2 * r))
-                item.setPos(QPointF(x, y))
-                item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-                outline = QPen(QColor(255, 255, 255) if is_target else QColor(0, 0, 0))
-                outline.setWidthF(2.0 if is_target else 1.2)
-                if v == kp.OCCLUDED:
-                    outline = QPen(color)
-                    outline.setWidthF(2.0)
-                    outline.setStyle(Qt.PenStyle.DashLine)
-                    item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
-                else:
-                    item.setBrush(QBrush(color))
-                item.setPen(outline)
-                item.setZValue(Z_POINT)
-                item.setToolTip(f"bee {instance_id}: {name}{' (hidden)' if v == kp.OCCLUDED else ''}")
-                scene.addItem(item)
-                self.items.append(item)
+            shown = (is_target, tuple(rgb[:3]) if rgb else None,
+                     tuple((name, tuple(point)) for name, point in points.items()))
+            drawn = self._drawn.get(instance_id)
+            if drawn is not None:
+                # Items die with the scene when a new image is loaded; then they are made again.
+                alive = not (drawn[1] and sip.isdeleted(drawn[1][0]))
+                if alive and drawn[0] == shown:
+                    continue
+                self._remove(drawn[1])
+            self._drawn[instance_id] = (shown, self._make_items(instance_id, points, is_target, rgb))
+        self.items = [item for _, items in self._drawn.values() for item in items]
+
+    def _make_items(self, instance_id, points, is_target, rgb):
+        """Add one instance's edge lines and point markers to the scene; returns them."""
+        scene = self.canvas.scene
+        r = self.RADIUS_PX
+        index = {name: i for i, name in enumerate(self.names)}
+        items = []
+        edge_pen = QPen(QColor(*rgb[:3]) if rgb else QColor(255, 255, 255))
+        edge_pen.setCosmetic(True)
+        edge_pen.setWidthF(2.5 if is_target else 1.6)
+        for a, b in self.config.edges:
+            if a in points and b in points:
+                line = QGraphicsLineItem(points[a][0], points[a][1], points[b][0], points[b][1])
+                line.setPen(edge_pen)
+                line.setZValue(Z_EDGE)
+                scene.addItem(line)
+                items.append(line)
+        for name, (x, y, v) in points.items():
+            color = QColor(*keypoint_color(name, index.get(name, len(index))))
+            item = QGraphicsEllipseItem(QRectF(-r, -r, 2 * r, 2 * r))
+            item.setPos(QPointF(x, y))
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            outline = QPen(QColor(255, 255, 255) if is_target else QColor(0, 0, 0))
+            outline.setWidthF(2.0 if is_target else 1.2)
+            if v == kp.OCCLUDED:
+                outline = QPen(color)
+                outline.setWidthF(2.0)
+                outline.setStyle(Qt.PenStyle.DashLine)
+                item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+            else:
+                item.setBrush(QBrush(color))
+            item.setPen(outline)
+            item.setZValue(Z_POINT)
+            item.setToolTip(f"bee {instance_id}: {name}{' (hidden)' if v == kp.OCCLUDED else ''}")
+            scene.addItem(item)
+            items.append(item)
+        return items
