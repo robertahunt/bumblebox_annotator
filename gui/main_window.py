@@ -262,6 +262,9 @@ class MainWindow(QMainWindow):
         self._annotation_revision = 0
         self.dirty_frame_annotation_keys = set()
         self.dirty_video_annotation_ids = set()
+        # Background saves after which the next instance ID is to be worked out again:
+        # (project, video, frame, revision), as the save worker names them.
+        self._next_id_refresh_after = set()
         self.coco_export_dirty = False
         
         # Throttled instance list update (performance optimization)
@@ -1706,6 +1709,12 @@ class MainWindow(QMainWindow):
 
     def _receive_snapshot_saved(self, result):
         """An old save must never mark newer edits (or another frame) clean."""
+        saved_key = (result['project'], result['video'], result['frame'], result['revision'])
+        if saved_key in self._next_id_refresh_after:
+            # A save the user asked for: deletions in it may have lowered the next instance ID.
+            self._next_id_refresh_after.discard(saved_key)
+            if result['project'] == str(self.project_path):
+                self._refresh_video_next_mask_id(result['video'])
         if result['project'] == str(self.project_path) and -1 in result['records']:
             # The video's shared masks are on screen on every frame of it, whichever frame saved them.
             self._receive_saved_attribution(result['project'], result['video'], -1, result['records'][-1])
@@ -4751,13 +4760,19 @@ class MainWindow(QMainWindow):
         return had_edit_pixels
 
     def _save_annotation_sources(self, video_id=None, list_idx=None, annotations=None,
-                                 force=False, use_background=False, refresh_next_id=False, leaving=False):
+                                 force=False, use_background=False, refresh_next_id=False, leaving=False,
+                                 requested=False):
         """Save dirty source annotation files without regenerating derived COCO files.
 
         leaving: the frame on screen is about to be replaced by another (with use_background and no
         annotations given). The save is queued even behind one still being written, and the frame is
         counted as saved at once, since nothing will be on screen to mark saved later; a write that
         fails is reported through the save worker like any other background save.
+
+        requested: the user asked for this save (with use_background and no annotations given). It
+        too is queued behind a save still being written, so that what is on screen now is certain
+        to be written; the frame counts as saved once that has happened, as after an autosave.
+        With refresh_next_id the next instance ID is worked out again when the files are on disk.
         """
         if not self.project_path:
             return {'saved_any': False, 'reason': 'no_project'}
@@ -4784,15 +4799,19 @@ class MainWindow(QMainWindow):
         if use_background and annotations is None:
             if target_video_id != self.current_video_id or target_list_idx != self.current_frame_idx:
                 raise ValueError('Canvas snapshots can only save the displayed frame')
-            if self.save_worker.save_queue.unfinished_tasks and not leaving:
+            if self.save_worker.save_queue.unfinished_tasks and not (leaving or requested):
                 return {'saved_any': False, 'reason': 'pending'}
+            if requested:
+                self._commit_canvas_edit_if_needed()
             save_frame = force or self.current_frame_modified or frame_key in self.dirty_frame_annotation_keys
             save_video = force or self.current_frame_modified or target_video_id in self.dirty_video_annotation_ids
             if not save_frame and not save_video:
                 return {'saved_any': False, 'reason': 'clean'}
-            already_queued = (str(self.project_path), target_video_id, frame_idx_in_video,
-                              self._annotation_revision) in tuple(self.save_worker.pending_snapshots)
-            if not (leaving and already_queued):  # an autosave of exactly this state may still be writing
+            snapshot_key = (str(self.project_path), target_video_id, frame_idx_in_video, self._annotation_revision)
+            already_queued = snapshot_key in tuple(self.save_worker.pending_snapshots)
+            if refresh_next_id:
+                self._next_id_refresh_after.add(snapshot_key)
+            if not ((leaving or requested) and already_queued):  # an autosave of exactly this state may still be writing
                 self._capture_count_baseline(target_video_id, frame_idx_in_video, save_frame, save_video)
                 task = SnapshotSave(AnnotationSnapshot.capture(self.canvas),
                                     frozenset(frame_categories(self.annotation_manager.project_info)),
@@ -9890,14 +9909,17 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            save_summary = self._save_annotation_sources(refresh_next_id=True)
+            # The save thread builds and writes the files, as it does for an autosave, so the
+            # window does not stop meanwhile (collecting a frame of 30 bees here held it for
+            # 0.4 s). Its status line says when they are on disk; a failed write is reported
+            # like any other background save. As before, Save finishes the mask being edited.
+            save_summary = self._save_annotation_sources(use_background=True, requested=True,
+                                                         refresh_next_id=True)
 
             if save_summary.get('saved_any'):
-                saved_parts = ", ".join(save_summary.get('saved_files', []))
                 self.status_label.setText(
-                    f"✓ Saved {saved_parts} annotations for "
-                    f"{save_summary['video_id']} frame {save_summary['frame_idx']} "
-                    f"(COCO updates on Export/Train)"
+                    f"💾 Saving annotations for {save_summary['video_id']} "
+                    f"frame {save_summary['frame_idx']} (COCO updates on Export/Train)"
                 )
             elif self.coco_export_dirty:
                 self.status_label.setText(

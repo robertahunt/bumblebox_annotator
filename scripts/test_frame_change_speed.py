@@ -225,6 +225,67 @@ class FrameChangeTests(unittest.TestCase):
         self.assertTrue((bees[0]['mask'][20:24, 0:10] == 255).all())
         self.assertEqual(int(np.count_nonzero(shared[0]['mask'])), 8 * 15)
 
+    def test_save_hands_the_work_to_the_save_thread_and_the_frame_is_saved_when_it_is_written(self):
+        window = self.open()
+        self.go(window, 0)
+        self.edit(window, 1, 'bee')  # an edit left open: Save finishes it, as it always has
+        release, in_main_thread = self.held_saves(window)
+        with patch.object(window.canvas, 'get_annotations', side_effect=AssertionError('built every mask here')), \
+                patch.object(window.save_worker, 'wait_until_idle', side_effect=AssertionError('waited for a save')):
+            started = time.perf_counter()
+            window.save_annotations()
+            took = time.perf_counter() - started
+        self.assertLess(took, 5)  # did not sit out the 20 s the held save would take
+        self.assertEqual(window.canvas.editing_instance_id, -1)
+        self.assertIn('Saving', window.status_label.text())
+        # Not written yet, so not counted as saved yet.
+        self.assertTrue(window.current_frame_modified)
+        self.assertFalse((self.on_disk(window)[0][0]['mask'][20:24, 0:10] == 255).any())
+        with patch.object(window, '_refresh_video_next_mask_id', wraps=window._refresh_video_next_mask_id) as next_id:
+            release.set()
+            self.wait_saved(window)
+            next_id.assert_called_once_with('alpha')  # worked out from the files, once they are there
+        self.assertFalse(any(in_main_thread))
+        self.assertFalse(window.current_frame_modified)
+        self.assertNotIn(('alpha', 0), window.dirty_frame_annotation_keys)
+        self.assertFalse(window._next_id_refresh_after)
+        self.assertFalse(window.save_worker.failed_tasks)
+        bees, shared = self.on_disk(window)
+        np.testing.assert_array_equal(bees[0]['mask'] > 0, window.canvas.bee_mask == 1)
+        self.assertTrue((bees[0]['mask'][20:24, 0:10] == 255).all())
+        # Nothing changed since: Save says so and queues nothing.
+        window.save_annotations()
+        self.assertFalse(window.save_worker.save_queue.unfinished_tasks)
+        self.assertIn('✓', window.status_label.text())
+
+    def test_save_during_an_autosave_still_writes_what_is_on_screen_now(self):
+        window = self.open()
+        self.go(window, 0)
+        self.edit(window, 1, 'bee')
+        release, _threads = self.held_saves(window)
+        window.workflow.autosave()  # an autosave of the first edit is now being written
+        self.assertTrue(window.save_worker.save_queue.unfinished_tasks)
+        window.canvas.editing_mask[26:30, 0:10] = 255  # a second stroke
+        window._mark_current_annotations_dirty()
+        window.save_annotations()
+        self.assertEqual(len(window.save_worker.pending_snapshots), 2)  # queued behind the autosave
+        release.set()
+        self.wait_saved(window)
+        self.assertFalse(window.current_frame_modified)
+        bees, _shared = self.on_disk(window)
+        self.assertTrue((bees[0]['mask'][20:24, 0:10] == 255).all())
+        self.assertTrue((bees[0]['mask'][26:30, 0:10] == 255).all())
+        # Asked again while a save of exactly this state is being written: nothing more is queued.
+        hold, _threads = self.held_saves(window)
+        self.edit(window, 2, 'bee')
+        window.save_annotations()
+        queued = set(window.save_worker.pending_snapshots)
+        window.save_annotations()
+        self.assertEqual(set(window.save_worker.pending_snapshots), queued)
+        hold.set()
+        self.wait_saved(window)
+        self.assertFalse(window.save_worker.failed_tasks)
+
     def test_the_next_frame_shows_an_edited_shared_mask_before_its_save_is_written(self):
         window = self.open()
         self.go(window, 0)
