@@ -497,8 +497,11 @@ class AssignmentInbox(QWidget):
         actor = dict(self.window.contributor_session or {})
         assignments = deepcopy(project['videos'])
         project_id = project['id']
+        # The file lists this session's uploads have read or written, where there are any.
+        manifests = getattr(getattr(self.window, '_assigned_upload_cache', None), 'manifests', None)
         worker = OperationWorker(lambda progress, cancelled:
-            shared_assignment_progress(configuration, project_id, actor, assignments, cancelled), self)
+            shared_assignment_progress(configuration, project_id, actor, assignments, cancelled,
+                                       manifests=manifests), self)
         worker.context = self.progress_context
         self.progress_worker = worker
         self.progress_requested = False

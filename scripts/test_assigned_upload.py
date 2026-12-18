@@ -1,6 +1,7 @@
 """Incremental assigned uploads using disposable local/shared projects only."""
 
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import unittest
@@ -11,7 +12,7 @@ from core.assigned_work import (AssignedUploadCache, LocalFilesChanged, latest_s
                                read_assignments, save_assignments)
 from core.backup_integrity import check_backup_integrity
 from core.project_delta import file_record
-from core.project_sync import _inventory, _read_json, _write_json, snapshot_file
+from core.project_sync import _digest, _inventory, _read_json, _write_json, snapshot_file
 from core.project_update import ManifestCache, PublishedProject
 from scripts import test_assigned_work as fixtures
 
@@ -314,10 +315,46 @@ class AssignedUploadTests(unittest.TestCase):
         with patch.object(PublishedProject, '_check_manifest', check):
             for pixel in ((0, 1), (0, 2), (0, 3)):
                 self.edit(local, pixel)
-                self.assertGreater(self.publish(local)['copied_files'], 0)
-        # The director's version, then each of this copy's own versions as the next upload builds on it.
-        self.assertEqual(len(checked), 3)
-        self.assertEqual(len(set(checked)), 3)
+                published = self.publish(local)
+                self.assertGreater(published['copied_files'], 0)
+        # The director's version only. Each of this copy's own versions is kept from the upload that
+        # wrote it, so the next upload, which builds on it, does not fetch and parse it again.
+        self.assertEqual(len(checked), 1)
+
+        # What was kept is what reading the stored file gives, in every part.
+        stored = Path(published['path']) / 'manifest.json'
+        stat = stored.stat()
+        fingerprint, kept, parents = self.cache.manifests.get((str(stored), stat.st_size, stat.st_mtime_ns))
+        self.assertEqual(kept, _read_json(stored))
+        self.assertEqual(json.dumps(kept, sort_keys=True), json.dumps(_read_json(stored), sort_keys=True))
+        self.assertEqual(fingerprint, _digest(stored))
+        fresh = PublishedProject(self.source, self.configuration, ManifestCache())
+        reference = (self.alex['id'], stored.parent.name)
+        read = fresh.snapshot(reference)
+        self.assertEqual((read['manifest_hash'], read['manifest'], read['parents']), (fingerprint, kept, parents))
+        # And a reader with the cache gets it without parsing anything.
+        with patch.object(PublishedProject, '_check_manifest', side_effect=AssertionError('read again')):
+            again = PublishedProject(self.source, self.configuration, self.cache.manifests).snapshot(reference)
+        self.assertEqual(again['manifest'], read['manifest'])
+
+    def test_a_large_value_written_in_pieces_is_the_same_text(self):
+        from core import project_sync
+        rng_names = [f'frames/video_{n % 7}/frame_{n:06d}.jpg' for n in range(53)]
+        files = {name: {'size': n * 37, 'sha256': f'{n:064x}'} for n, name in enumerate(rng_names)}
+        values = [
+            {'format': 3, 'files': files, 'empty': {}, 'list': list(range(41)), 'nested': {'a': [1, {'b': None}], 'c': 'd"e'},
+             'unicode': 'naïve ☃', 'number': 1.5, 'flag': True, 7: 'a number as a key'},
+            files, list(files.items()), {'only': 'small'}, [], {}, [files, files],
+            {'big list': [{'n': n, 'text': 'x' * (n % 5)} for n in range(60)], 'after': 1},
+        ]
+        for piece in (1, 2, 5, 16, 52, 53, 54, 10 ** 6):
+            with patch.object(project_sync, 'PIECE', piece):
+                for value in values:
+                    self.assertEqual(project_sync._dumps_in_pieces(value), json.dumps(value), piece)
+        with patch.object(project_sync, 'PIECE', 5):
+            target = self.base / 'pieces.json'
+            _write_json(target, values[0], compact=True)
+            self.assertEqual(target.read_text(), json.dumps(values[0]))
 
     def test_a_stored_file_list_changed_after_it_was_read_still_stops_the_upload(self):
         local = self.download()

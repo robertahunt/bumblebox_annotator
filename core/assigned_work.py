@@ -453,8 +453,14 @@ def assignment_status(view, entry, *, heads=None, current=None, cancelled=lambda
     return ('In Progress' if entry.get('started_at') else 'Assigned'), None
 
 
-def assigned_review_statuses(project, configuration, contributor, assignments, cancelled=lambda: False):
-    """Check published review states, without scanning local or remote mask payloads."""
+def assigned_review_statuses(project, configuration, contributor, assignments, cancelled=lambda: False,
+                             *, manifests=None):
+    """Check published review states, without scanning local or remote mask payloads.
+
+    manifests: a ManifestCache holding file lists this session has already read or written. This
+    check runs after every upload; without it, it fetched and parsed the same multi-megabyte lists
+    the upload had just handled.
+    """
     if cancelled():
         raise InterruptedError('Assignment check cancelled')
     if not configuration.get('root_id'):
@@ -462,7 +468,7 @@ def assigned_review_statuses(project, configuration, contributor, assignments, c
     state = require_contributor(project, contributor)
     if state and state['root_id'] != configuration['root_id']:
         raise ValueError('Choose the shared folder used for this assignment.')
-    view = PublishedProject(project, configuration)
+    view = PublishedProject(project, configuration, manifests=manifests)
     # This runs every minute beside the annotator's drawing, so it must stay light: only the
     # small pointer files are read unless someone has published a version not seen before.
     data = read_assignments(view)
@@ -498,14 +504,18 @@ def assignment_review_snapshot(view, contributor, assignments, cancelled=lambda:
             'assignment_revision': data['revision']}
 
 
-def shared_assignment_progress(configuration, project_id, contributor, assignments, cancelled=lambda: False):
-    """Read published progress without a local copy or any mask/image scans."""
+def shared_assignment_progress(configuration, project_id, contributor, assignments, cancelled=lambda: False,
+                               *, manifests=None):
+    """Read published progress without a local copy or any mask/image scans.
+
+    manifests: as for assigned_review_statuses. Nothing here changes a file list it is given.
+    """
     from core.annotation_work import published_index, summarize
     if cancelled():
         raise InterruptedError('Shared progress check cancelled')
     if not configuration.get('root_id'):
         raise ValueError('Connect the shared drive to check progress.')
-    view = PublishedProject.from_archive(configuration, project_id)
+    view = PublishedProject.from_archive(configuration, project_id, manifests=manifests)
     review = assignment_review_snapshot(view, contributor, assignments, cancelled)
     index = published_index(review['snapshot'], cached_only=True, cancelled=cancelled)
     videos = {}
@@ -1146,6 +1156,15 @@ def publish_work(project, configuration, contributor, ready=(), progress=None, c
             _write_json(project / 'annotations' / WORK_STATE, dict(state, pending_publication=receipt))
             stage.rename(revisions / revision)
             _write_json(home / 'latest.json', {'revision': revision})
+            try:
+                # The next upload starts from this version. What it would read back from the file
+                # is this list: its small parts pass through JSON here, as they did on the way to
+                # the file; the file list itself is plain names, sizes and checksums already.
+                written = json.loads(json.dumps({key: value for key, value in manifest.items() if key != 'files'}))
+                written['files'] = files
+                view.remember((contributor['id'], revision), written, receipt['manifest_hash'])
+            except (OSError, ValueError, TypeError):
+                pass  # nothing kept: the next upload reads the file, as before
         finally:
             if stage.exists():
                 shutil.rmtree(stage)

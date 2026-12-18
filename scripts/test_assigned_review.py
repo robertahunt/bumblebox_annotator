@@ -294,7 +294,7 @@ class AssignedReviewGuiTests(unittest.TestCase):
     def test_stale_profile_or_project_results_are_discarded(self):
         controls = AssignedReviewViews()
         started, release = Event(), Event()
-        def slow(*args):
+        def slow(*args, **options):
             started.set()
             release.wait(5)
             return {'alpha': 'Accepted'}

@@ -155,7 +155,7 @@ class SharedProgressGuiTests(unittest.TestCase):
         self.wait_progress(inbox)
         first, second = self.shared(video='alpha'), self.shared(video='beta')
         release, entered = Event(), Event()
-        def read(configuration, project_id, actor, assignments, cancelled):
+        def read(configuration, project_id, actor, assignments, cancelled, **options):
             if project_id == first['id']:
                 entered.set()
                 release.wait(3)

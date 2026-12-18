@@ -36,6 +36,33 @@ def _read_json(path):
         return json.load(handle)
 
 
+PIECE = 2000  # entries of a large dict or list encoded in one go
+
+
+def _dumps_in_pieces(value):
+    """json.dumps(value), character for character, made a few thousand entries at a time.
+
+    The fast encoder turns a whole value into text in one step, and other threads cannot run
+    Python code during that step: 18 ms for a 29,000-file list, which the window felt as a stall
+    during every upload. Between pieces they can.
+    """
+    if isinstance(value, dict) and (len(value) > PIECE or any(
+            isinstance(item, (dict, list)) and len(item) > PIECE for item in value.values())):
+        parts, items = [], list(value.items())
+        for start in range(0, len(items), PIECE):
+            chunk = items[start:start + PIECE]
+            if any(isinstance(item, (dict, list)) and len(item) > PIECE for _key, item in chunk):
+                parts.extend(json.dumps({key: None})[1:-len('null}')] + _dumps_in_pieces(item)
+                             for key, item in chunk)
+            else:
+                parts.append(json.dumps(dict(chunk))[1:-1])
+        return '{' + ', '.join(parts) + '}'
+    if isinstance(value, list) and len(value) > PIECE:
+        return '[' + ', '.join(json.dumps(value[start:start + PIECE])[1:-1]
+                               for start in range(0, len(value), PIECE)) + ']'
+    return json.dumps(value)
+
+
 def _write_json(path, value, *, mode=None, compact=False):
     """Write JSON to a temporary file beside `path`, flush it to disk, then put it in place.
 
@@ -51,7 +78,7 @@ def _write_json(path, value, *, mode=None, compact=False):
             if mode is not None:
                 os.fchmod(handle.fileno(), mode)
             if compact:
-                handle.write(json.dumps(value))
+                handle.write(_dumps_in_pieces(value))
             else:
                 json.dump(value, handle, indent=2)
             handle.flush()

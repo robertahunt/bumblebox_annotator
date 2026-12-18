@@ -102,9 +102,9 @@ class PublishedProject:
         self.cache = {}
 
     @classmethod
-    def from_archive(cls, configuration, project_id):
+    def from_archive(cls, configuration, project_id, manifests=None):
         view = cls.__new__(cls)
-        view.manifests = None
+        view.manifests = manifests
         view.project = None
         view.configuration = dict(configuration)
         view.root = check_destination(configuration['root'], configuration['root_id'])
@@ -148,6 +148,22 @@ class PublishedProject:
                   'manifest_hash': fingerprint, 'manifest': manifest, 'parents': parents}
         self.cache[cache_key] = result
         return result
+
+    def remember(self, reference, manifest, fingerprint):
+        """Keep the file list of a version this process has just written, so that the next
+        operation does not fetch the file from the shared drive and parse it again.
+
+        manifest must be what reading the file back would give, and fingerprint the checksum of the
+        file as written. Nothing is kept unless this object was given a ManifestCache.
+        """
+        if self.manifests is None:
+            return
+        contributor, revision = _reference(*reference)
+        home = _identity_folder(self.contributors, contributor, 'contributor')
+        manifest_path = _safe_child(_safe_child(home, Path('revisions') / revision), 'manifest.json')
+        stat = manifest_path.stat()
+        parents = dict(_reference(k, v) for k, v in manifest.get('base_heads', {}).items())
+        self.manifests.put((str(manifest_path), stat.st_size, stat.st_mtime_ns), (fingerprint, manifest, parents))
 
     def _check_manifest(self, manifest, contributor, path):
         """Refuse a manifest that is not this project's, or that names anything outside a project."""

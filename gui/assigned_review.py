@@ -29,6 +29,10 @@ class AssignedReviewViews(QWidget):
         self.stopping = False
         self.visible_count = None
         self.busy = lambda: False  # The owner sets this; True while a stroke is being drawn.
+        # The owner may set this to something that returns the session's ManifestCache
+        # (core.project_update), so that the check uses the file lists an upload has just read or
+        # written instead of fetching them.
+        self.manifests = lambda: None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
@@ -159,8 +163,10 @@ class AssignedReviewViews(QWidget):
         project, actor = self.project, dict(self.contributor)
         configuration, assignments = dict(self.configuration), deepcopy(self.assignments)
         self.pending, self.error = False, None
+        manifests = self.manifests()
         worker = VideoMetadataWorker(lambda progress, cancelled:
-            assigned_review_statuses(project, configuration, actor, assignments, cancelled), QApplication.instance())
+            assigned_review_statuses(project, configuration, actor, assignments, cancelled,
+                                     manifests=manifests), QApplication.instance())
         worker.context = self.context
         self.worker = worker
         self.destroyed.connect(worker.cancel)

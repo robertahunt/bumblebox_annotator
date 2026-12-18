@@ -166,6 +166,8 @@ class AnnotationWorkBrowser(QObject):
         browser = window.video_browser
         self.review = AssignedReviewViews()
         self.review.busy = lambda: bool(getattr(window.canvas, 'is_drawing', False))
+        # Asked for at each check: the window makes its cache after this panel, and may replace it.
+        self.review.manifests = lambda: getattr(getattr(window, '_assigned_upload_cache', None), 'manifests', None)
         layout.insertWidget(layout.indexOf(window.video_list), self.review)
         self.review.changed.connect(self.apply)
         # Work on stays visible; every other filter lives behind one Filters button.
