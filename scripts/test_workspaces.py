@@ -443,6 +443,49 @@ class WorkspaceGuiTests(unittest.TestCase):
         flow.checked(worker, str(self.source), generation)
         self.assertTrue(flow.pending())
 
+    def test_the_settings_file_is_written_later_and_only_when_unpublished_work_starts_or_ends(self):
+        flow = self.load()
+        key = flow.key('unpublished')
+        with patch.object(type(flow.settings), 'sync', wraps=flow.settings.sync) as written:
+            flow.saved()                    # the first save since the last upload
+            self.assertTrue(flow.pending())  # known at once
+            written.assert_not_called()      # on disk a moment later, not in the middle of the work
+            self.assertTrue(flow._flags_timer.isActive())
+            # While a mouse button is down the write waits for it to come up.
+            with patch('gui.workspaces.QApplication.mouseButtons', return_value=Qt.MouseButton.LeftButton):
+                flow.write_noted_flags()
+            written.assert_not_called()
+            self.assertTrue(flow._flags_timer.isActive())
+            flow.write_noted_flags()
+            self.assertEqual(written.call_count, 1)
+            self.assertTrue(self.settings.value(key, False, type=bool))
+            self.assertFalse(flow._flags_timer.isActive())
+            for _ in range(4):              # more saves change nothing worth writing
+                flow.saved()
+                flow.write_noted_flags()
+            self.assertEqual(written.call_count, 1)
+            flow.uploaded()
+            self.assertFalse(flow.pending())
+            flow.write_noted_flags()
+            self.assertEqual(written.call_count, 2)
+            self.assertFalse(self.settings.value(key, True, type=bool))
+            flow.saved()
+            flow.uploaded()                  # saved and uploaded before the file was touched: nothing to write
+            flow.write_noted_flags()
+            self.assertEqual(written.call_count, 2)
+            # Closing writes what is still only in memory, even with a button held.
+            flow.saved()
+            with patch('gui.workspaces.QApplication.mouseButtons', return_value=Qt.MouseButton.LeftButton):
+                flow.write_noted_flags(now=True)
+            self.assertEqual(written.call_count, 3)
+            self.assertTrue(self.settings.value(key, False, type=bool))
+            # The shared-folder check, which works the answer out afresh, overrides a noted value.
+            flow.saved()
+            worker = Mock(error=None, result={'status': 'current', 'message': 'No newer version', 'changed': False})
+            flow.worker = worker
+            flow.checked(worker, str(self.source), flow.generation)
+            self.assertFalse(flow.pending())
+
     def test_preferences_are_separate_for_each_contributor_and_project(self):
         flow = self.load()
         first = flow.key('workspace')

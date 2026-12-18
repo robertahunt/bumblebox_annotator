@@ -146,6 +146,39 @@ class AutomaticWorkTests(unittest.TestCase):
         restarted.published({'ready': ['alpha']})
         self.assertFalse(WorkSession(local, actor).data['pending'])
 
+    def test_the_time_of_the_last_edit_alone_is_not_written_on_every_save(self):
+        local = self.download()
+        actor = self.device()
+        session = WorkSession(local, actor)
+        session.start()
+        on_disk = lambda: WorkSession(local, actor).data
+        with patch('core.work_session._write_json', wraps=_write_json) as written:
+            session.changed('alpha', queue=True)            # queues an upload: written at once
+            self.assertEqual(written.call_count, 1)
+            self.assertTrue(on_disk()['pending'])
+            for _ in range(5):                               # five more saves: only the time moves
+                session.changed('alpha', queue=True)
+            self.assertEqual(written.call_count, 1)
+            self.assertNotEqual(session.data['last_edited_at'], on_disk()['last_edited_at'])
+            session.changed('beta', queue=True)              # another video: at once
+            self.assertEqual((written.call_count, on_disk()['last_video']), (2, 'beta'))
+            session.changed('beta', queue=True, completed=True)  # a completed frame: at once
+            self.assertEqual(written.call_count, 3)
+            self.assertEqual(on_disk()['last_completion_at'], session.data['last_completion_at'])
+            session.published({'ready': []})                 # the upload clears the queue
+            session.changed('beta', queue=True)              # so the next save queues one again
+            self.assertEqual(written.call_count, 5)
+            self.assertTrue(on_disk()['pending'])
+            session._written_at -= WorkSession.EDIT_TIME_WRITTEN_EVERY  # long enough ago
+            session.changed('beta', queue=True)
+            self.assertEqual(written.call_count, 6)
+            self.assertEqual(on_disk()['last_edited_at'], session.data['last_edited_at'])
+        # Whatever was not written yet goes out with the next write of the record.
+        session.changed('beta', queue=True)
+        session.end()
+        self.assertEqual(on_disk()['last_edited_at'], session.data['last_edited_at'])
+        self.assertEqual(session.report()['last_edited_at'], session.data['last_edited_at'])
+
     def test_heartbeat_bounded_separate_devices_and_not_a_false_online_claim(self):
         local = self.download()
         a = WorkSession(local, self.device())

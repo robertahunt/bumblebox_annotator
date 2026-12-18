@@ -8,6 +8,7 @@ replaced atomically; no shared append file or growing per-heartbeat history.
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from core.contributors import utc_now
@@ -28,8 +29,14 @@ class WorkSession:
             raise ValueError('Unsupported local work-session record; update the app.')
         _uuid(self.data['copy_id'])
 
+    # How stale the time of the last edit may be on disk. It is advisory (see above), and a save
+    # that changes nothing else used to rewrite the record, flushed to disk, on every autosave:
+    # 5 ms with the window standing still each time.
+    EDIT_TIME_WRITTEN_EVERY = 30.0
+
     def save(self):
         _write_json(self.path, self.data)
+        self._written_at = monotonic()
 
     def start(self):
         if self.data.get('state') == 'closed':
@@ -38,12 +45,18 @@ class WorkSession:
         self.save()
 
     def changed(self, video=None, *, queue=False, completed=False):
+        """Note an edit. Written to disk at once if it queues an upload, names another video or
+        completes something; if only the time of the last edit moved, at most every
+        EDIT_TIME_WRITTEN_EVERY seconds (every later write of the record carries the latest time)."""
+        more = (self.data.get('last_video') != video or completed
+                or (queue and not self.data.get('pending')))
         self.data.update(last_edited_at=utc_now(), last_video=video)
         if queue:
             self.data['pending'] = True
         if completed:
             self.data['last_completion_at'] = utc_now()
-        self.save()
+        if more or monotonic() - getattr(self, '_written_at', float('-inf')) >= self.EDIT_TIME_WRITTEN_EVERY:
+            self.save()
 
     def published(self, result):
         self.data.update(pending=False, last_uploaded_at=utc_now(),

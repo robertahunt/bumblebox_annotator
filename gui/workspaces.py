@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, QPointF, QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPalette, QTransform
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QHBoxLayout,
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, QHBoxLayout,
                             QLabel, QMenu, QMessageBox,
                             QPushButton, QScrollArea, QStackedWidget, QStyle,
                             QTabBar, QToolBar, QToolButton, QVBoxLayout, QWidget,
@@ -229,6 +229,8 @@ class ProjectHome(QWidget):
 class WorkspaceController(QObject):
     names = ('Annotate', 'Review', 'Train', 'Assignments', 'Manage')
 
+    FLAGS_WRITTEN_AFTER_MS = 1500  # see _note_unpublished
+
     def __init__(self, window, settings):
         super().__init__(window)
         self.window, self.settings = window, settings
@@ -366,6 +368,12 @@ class WorkspaceController(QObject):
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(2500)
         self.save_timer.timeout.connect(self.autosave)
+        # See _note_unpublished.
+        self._unwritten_flags = {}
+        self._flags_timer = QTimer(self)
+        self._flags_timer.setSingleShot(True)
+        self._flags_timer.timeout.connect(self.write_noted_flags)
+        QApplication.instance().aboutToQuit.connect(self._write_flags_at_quit)
         from gui.automatic_work import AutomaticWork
         self.automatic_work = AutomaticWork(self)
         from gui.automatic_intake import AutomaticIntake
@@ -704,7 +712,10 @@ class WorkspaceController(QObject):
         return bool(record.get('enabled'))
 
     def pending(self):
-        return self.settings.value(self.key('unpublished'), False, type=bool)
+        key = self.key('unpublished')
+        if key in self._unwritten_flags:
+            return self._unwritten_flags[key]
+        return self.settings.value(key, False, type=bool)
 
     def edited(self):
         self.window.invalidate_backup_estimate()
@@ -712,11 +723,42 @@ class WorkspaceController(QObject):
         self.update_save_status()
         self.save_timer.start()
 
+    def _note_unpublished(self, unpublished):
+        """Record whether there are saves the shared copy does not have.
+
+        pending() knows at once. The settings file gets it a moment later, when no mouse button is
+        down, and only if it differs from what the file has: writing that file takes 10 to 25 ms
+        with the window standing still, and it used to be written after every save and, in the
+        middle of whatever was being drawn, after every upload. If the app dies in that moment, the
+        next start works the answer out again from the shared folder (checked()).
+        """
+        self._unwritten_flags[self.key('unpublished')] = bool(unpublished)
+        self._flags_timer.start(self.FLAGS_WRITTEN_AFTER_MS)
+
+    def _write_flags_at_quit(self):
+        self.write_noted_flags(now=True)
+
+    def write_noted_flags(self, now=False):
+        """Put what _note_unpublished noted into the settings file; now=True even during a stroke."""
+        if not self._unwritten_flags:
+            return
+        if not now and QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self._flags_timer.start(250)
+            return
+        self._flags_timer.stop()
+        changed = False
+        for key, value in self._unwritten_flags.items():
+            if not self.settings.contains(key) or self.settings.value(key, False, type=bool) != value:
+                self.settings.setValue(key, value)
+                changed = True
+        self._unwritten_flags.clear()
+        if changed:
+            self.settings.sync()
+
     def saved(self, refresh=True):
         self.window.invalidate_backup_estimate()
         self.generation += 1
-        self.settings.setValue(self.key('unpublished'), True)
-        self.settings.sync()
+        self._note_unpublished(True)
         self.automatic_work.saved()
         self.update_save_status()
         if refresh and hasattr(self.window, 'annotation_work'):
@@ -726,8 +768,7 @@ class WorkspaceController(QObject):
 
     def uploaded(self):
         self.generation += 1
-        self.settings.setValue(self.key('unpublished'), False)
-        self.settings.sync()
+        self._note_unpublished(False)
         self.update_save_status()
         self.shared_status.setText('Shared copy: upload verified')
         self.update_button.hide()
@@ -826,6 +867,7 @@ class WorkspaceController(QObject):
         self.update_button.setVisible(result['status'] in ('update', 'attention') and not self.assigned())
         self.update_help.setVisible(not self.update_button.isHidden())
         if generation == self.generation and result['changed'] is not None:
+            self._unwritten_flags.pop(self.key('unpublished'), None)
             self.settings.setValue(self.key('unpublished'), result['changed'])
             if result['changed']:
                 self.automatic_work.queue_existing()
@@ -893,4 +935,5 @@ class WorkspaceController(QObject):
         if not self.stop_check():
             window.status_label.setText('Shared-folder check is stopping; please close again in a moment')
             return False
+        self.write_noted_flags(now=True)
         return True

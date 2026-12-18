@@ -309,7 +309,9 @@ frame still being written. While a save of a video's shared masks (hive, pollen)
 is pending, other frames show them from memory. A save rewrites only the files
 whose contents changed: an edit to a bee leaves the video's hive and pollen files
 alone, and saving again without changes writes nothing. Local saves may still
-take time for large video-wide masks. Manual Save remains available. Unsaved changes, Saving locally, Local save failed,
+take time for large video-wide masks. Manual Save (Ctrl+S) remains available: it finishes the
+mask being edited and hands the same work to the save thread, so the window keeps responding;
+the status line says when the files are on disk. Unsaved changes, Saving locally, Local save failed,
 and Changes to upload are distinct states.
 
 Closing saves pending local annotation edits and waits for outstanding writes.
