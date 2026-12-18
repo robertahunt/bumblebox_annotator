@@ -19,11 +19,16 @@ class MaskGeometry:
     centroid: tuple | None = None
 
 
-def measure_mask(mask):
+def measure_mask(mask, bbox=None):
+    """Area, bounding box and centroid of a mask's nonzero pixels.
+
+    bbox is the (x, y, width, height) around them when the caller already has it, which saves
+    reading the whole array to find it.
+    """
     if mask is None:
         return MaskGeometry()
     binary = mask if mask.dtype == np.uint8 else (mask > 0).astype(np.uint8)
-    x, y, width, height = cv2.boundingRect(binary)
+    x, y, width, height = cv2.boundingRect(binary) if bbox is None else bbox
     if not width or not height:
         return MaskGeometry()
     moments = cv2.moments(binary[y:y + height, x:x + width], binaryImage=True)
@@ -85,11 +90,32 @@ def measure_located(mask, instance_id, box):
                         (x + moments['m10'] / area, y + moments['m01'] / area))
 
 
+def locate_instance(mask, instance_id, area=None):
+    """(row slice, column slice) tightly around one instance, or None if it has no pixels.
+
+    area limits the search to a (row slice, column slice) the instance is known to lie in; without
+    it the whole array is read.
+    """
+    if area is None:
+        area = (slice(0, mask.shape[0]), slice(0, mask.shape[1]))
+    x, y, width, height = cv2.boundingRect((mask[area] == instance_id).view(np.uint8))
+    if not width or not height:
+        return None
+    top, left = area[0].start + y, area[1].start + x
+    return (slice(top, top + height), slice(left, left + width))
+
+
+def _union(first, second):
+    return (slice(min(first[0].start, second[0].start), max(first[0].stop, second[0].stop)),
+            slice(min(first[1].start, second[1].start), max(first[1].stop, second[1].stop)))
+
+
 class MaskGeometryCache:
     """Cache scalars, not pixel copies; callers invalidate after in-place writes.
 
-    A newly seen array is scanned once to find where every instance is. After an
-    in-place edit only the edited instances are measured again, one at a time.
+    A newly seen array is scanned once to find where every instance is. After an in-place edit only
+    the edited instances are looked for again, each inside the rectangle it could be in when the
+    caller says where the edit was.
     """
 
     def __init__(self):
@@ -101,36 +127,72 @@ class MaskGeometryCache:
         else:
             self._categories.pop(category, None)
 
-    def invalidate_instances(self, category, instance_ids):
+    def invalidate_instances(self, category, instance_ids, region=None):
         """Discard measurements only for instances affected by an in-place edit.
 
-        IDs are rediscovered because edits may add an instance or erase the last
-        pixel of an overlapped neighbor. Other scalar measurements remain valid.
+        The affected instances are looked for again on the next use, since an edit may add an
+        instance or erase the last pixel of an overlapped neighbour. Other measurements stay.
+        region is the (x, y, width, height) rectangle outside which no pixel changed, when the
+        caller knows it: each instance is then searched for in that rectangle and where it was
+        before, instead of in the whole array (about 10 ms each on a 4056 x 3040 frame).
         Whole-array replacements still use invalidate(category).
         """
         entry = self._categories.get(category)
         if entry is None:
             return
+        instance_ids = [int(instance_id) for instance_id in instance_ids if int(instance_id) > 0]
         for instance_id in instance_ids:
-            entry['geometry'].pop(int(instance_id), None)
+            entry['geometry'].pop(instance_id, None)
+        if not entry['complete']:
+            # Where the instances are is not known (never scanned, or IDs too large for one pass):
+            # the next use scans the whole array.
             if entry['boxes'] is not None:
-                entry['boxes'].pop(int(instance_id), None)
-        entry['ids'] = None
+                for instance_id in instance_ids:
+                    entry['boxes'].pop(instance_id, None)
+            entry['ids'] = None
+            return
+        area = None
+        if region is not None:
+            x, y, width, height = (int(value) for value in region)
+            area = (slice(y, y + height), slice(x, x + width))
+        stale = entry['stale']
+        for instance_id in instance_ids:
+            before = entry['boxes'].pop(instance_id, None)
+            if instance_id in stale:
+                # Already waiting to be found: where it was before the earlier edit is in there.
+                before = stale[instance_id]
+                if before is None:
+                    continue  # the whole array will be read anyway
+            if area is None:
+                stale[instance_id] = None
+            else:
+                stale[instance_id] = area if before is None else _union(before, area)
 
     def _entry(self, category, mask):
         entry = self._categories.get(category)
         if entry is None or entry['source']() is not mask:
-            entry = {'source': weakref.ref(mask), 'ids': None, 'geometry': {}, 'boxes': None}
+            entry = {'source': weakref.ref(mask), 'ids': None, 'geometry': {}, 'boxes': None,
+                     'complete': False, 'stale': {}}
             self._categories[category] = entry
         return entry
 
     def _boxes(self, entry, mask):
-        """Bounding slices from the one pass over a newly seen array ({} if it can't be used)."""
+        """Bounding slices of every instance ({} if the array can't be scanned in one pass)."""
         if entry['boxes'] is None:
             located = locate_instances(mask)
             entry['boxes'] = located or {}
+            # complete: every instance in the array has a box here, so one without is not there.
+            entry['complete'] = located is not None
+            entry['stale'] = {}
             if located is not None and entry['ids'] is None:
                 entry['ids'] = tuple(located)  # ascending, as np.unique gives them
+        elif entry['stale']:
+            for instance_id, area in entry['stale'].items():
+                box = locate_instance(mask, instance_id, area)
+                if box is not None:
+                    entry['boxes'][instance_id] = box
+            entry['stale'] = {}
+            entry['ids'] = tuple(sorted(entry['boxes']))
         return entry['boxes']
 
     def instance_ids(self, category, mask):
@@ -138,8 +200,7 @@ class MaskGeometryCache:
             self.invalidate(category)
             return ()
         entry = self._entry(category, mask)
-        if entry['ids'] is None:
-            self._boxes(entry, mask)
+        self._boxes(entry, mask)
         if entry['ids'] is None:
             entry['ids'] = tuple(int(value) for value in np.unique(mask) if value > 0)
         return entry['ids']
@@ -151,6 +212,11 @@ class MaskGeometryCache:
         entry = self._entry(category, mask)
         if instance_id not in entry['geometry']:
             box = self._boxes(entry, mask).get(instance_id)
-            entry['geometry'][instance_id] = (measure_located(mask, instance_id, box) if box is not None
-                                              else measure_mask(mask == instance_id))
+            if box is not None:
+                measured = measure_located(mask, instance_id, box)
+            elif entry['complete']:
+                measured = MaskGeometry()  # not in the array: no need to read it to find that out
+            else:
+                measured = measure_mask(mask == instance_id)
+            entry['geometry'][instance_id] = measured
         return entry['geometry'][instance_id]

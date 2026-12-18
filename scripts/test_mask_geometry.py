@@ -15,6 +15,7 @@ from PyQt6.QtCore import QPointF, Qt
 from PyQt6.QtWidgets import QApplication, QGraphicsPathItem, QMessageBox
 
 from core.categories import BROOD_CATEGORIES
+from core import mask_geometry
 from core.mask_geometry import (MAX_LOCATED_ID, MaskGeometry, MaskGeometryCache, locate_instances,
                                 measure_mask, write_mask_into)
 from gui.canvas import ImageCanvas
@@ -216,6 +217,119 @@ class MaskGeometryTests(unittest.TestCase):
         for instance_id in (1, 2, 9):
             self.assert_matches_pixels(cache.geometry('bee', source, instance_id), source == instance_id)
         self.assertIs(cache.geometry('bee', source, 3), untouched)
+
+
+REGION_SHAPE = (120, 160)
+
+
+class RegionSearchTests(unittest.TestCase):
+    """The geometry cache after an edit that says where it was."""
+
+    def labels(self):
+        labels = np.zeros(REGION_SHAPE, np.int32)
+        labels[10:30, 10:40] = 1
+        labels[50:90, 60:100] = 2
+        labels[100:110, 5:25] = 7
+        return labels
+
+    def assert_cache_matches(self, cache, labels):
+        self.assertEqual(cache.instance_ids('bee', labels),
+                         tuple(int(v) for v in np.unique(labels) if v > 0))
+        for instance_id in (1, 2, 3, 7, 9):
+            actual, expected = cache.geometry('bee', labels, instance_id), reference_geometry(labels == instance_id)
+            self.assertEqual((actual.area, actual.bbox), (expected.area, expected.bbox), instance_id)
+            if expected.centroid is not None:
+                np.testing.assert_allclose(actual.centroid, expected.centroid, atol=1e-9)
+
+    def no_whole_array_work(self):
+        """Nothing may look for instances in the whole array again."""
+        return (patch.object(mask_geometry, 'locate_instances', side_effect=AssertionError('scanned the whole array')),
+                patch.object(mask_geometry, 'measure_mask', side_effect=AssertionError('measured a whole array')),
+                patch.object(np, 'unique', side_effect=AssertionError('sorted the whole array')))
+
+    def test_instances_are_found_again_inside_the_edited_rectangle_only(self):
+        labels, cache = self.labels(), MaskGeometryCache()
+        self.assert_cache_matches(cache, labels)
+        edits = [
+            # (rows, columns, value written, instances it touches)
+            ((slice(20, 60), slice(30, 70)), 3, (1, 2, 3)),    # a new instance over parts of two others
+            ((slice(10, 30), slice(10, 40)), 0, (1, 3)),       # erases all that was left of 1
+            ((slice(100, 110), slice(5, 25)), 9, (7, 9)),      # replaces 7 entirely by a new 9
+            ((slice(0, 120), slice(0, 160)), 0, (2, 3, 9)),    # everything goes
+            ((slice(5, 8), slice(150, 160)), 2, (2,)),         # an instance that had vanished returns
+        ]
+        for (rows, columns), value, touched in edits:
+            with self.subTest(value=value, rows=rows):
+                labels[rows, columns] = value
+                region = (columns.start, rows.start, columns.stop - columns.start, rows.stop - rows.start)
+                cache.invalidate_instances('bee', touched, region=region)
+                scans = self.no_whole_array_work()
+                with scans[0], scans[1]:
+                    ids = cache.instance_ids('bee', labels)
+                    geometries = {i: cache.geometry('bee', labels, i) for i in (1, 2, 3, 7, 9)}
+                self.assertEqual(ids, tuple(int(v) for v in np.unique(labels) if v > 0))
+                for instance_id, actual in geometries.items():
+                    expected = reference_geometry(labels == instance_id)
+                    self.assertEqual((actual.area, actual.bbox), (expected.area, expected.bbox))
+
+    def test_two_edits_before_the_next_look_search_both_places(self):
+        labels, cache = self.labels(), MaskGeometryCache()
+        cache.instance_ids('bee', labels)
+        labels[0:5, 0:5] = 2
+        cache.invalidate_instances('bee', (2,), region=(0, 0, 5, 5))
+        labels[115:120, 150:160] = 2
+        cache.invalidate_instances('bee', (2,), region=(150, 115, 10, 5))
+        self.assert_cache_matches(cache, labels)
+        self.assertEqual(cache.geometry('bee', labels, 2).bbox, (0, 0, 160, 120))
+
+    def test_an_edit_that_does_not_say_where_still_gets_the_right_answer(self):
+        labels, cache = self.labels(), MaskGeometryCache()
+        cache.instance_ids('bee', labels)
+        labels[0:3, 0:3] = 1  # far from where instance 1 was
+        labels[50:90, 60:100] = 0
+        cache.invalidate_instances('bee', (1, 2))
+        self.assert_cache_matches(cache, labels)
+        # A known place after an unknown one must not narrow the search again.
+        labels[117:120, 157:160] = 1
+        cache.invalidate_instances('bee', (1,))
+        cache.invalidate_instances('bee', (1,), region=(0, 0, 3, 3))
+        self.assert_cache_matches(cache, labels)
+
+    def test_an_instance_that_is_not_there_is_not_looked_for(self):
+        labels, cache = self.labels(), MaskGeometryCache()
+        cache.instance_ids('bee', labels)
+        scans = self.no_whole_array_work()
+        with scans[0], scans[1], scans[2]:
+            self.assertEqual(cache.geometry('bee', labels, 55), MaskGeometry())
+            self.assertEqual(cache.geometry('bee', labels, 1).area, 600)
+
+    def test_untouched_measurements_are_the_same_objects_afterwards(self):
+        labels, cache = self.labels(), MaskGeometryCache()
+        kept = cache.geometry('bee', labels, 7)
+        labels[10:30, 10:40] = 0
+        cache.invalidate_instances('bee', (1, 0, -4), region=(10, 10, 30, 20))  # 0 and below are not instances
+        self.assertIs(cache.geometry('bee', labels, 7), kept)
+        self.assertEqual(cache.instance_ids('bee', labels), (2, 7))
+
+    def test_ids_too_large_for_one_pass_fall_back_to_whole_array_work(self):
+        labels, cache = self.labels(), MaskGeometryCache()
+        labels[100:110, 5:25] = MAX_LOCATED_ID + 5
+        self.assertEqual(cache.instance_ids('bee', labels), (1, 2, MAX_LOCATED_ID + 5))
+        labels[10:30, 10:40] = 0
+        labels[0:4, 100:104] = 3
+        cache.invalidate_instances('bee', (1, 3), region=(0, 0, 160, 30))
+        self.assertEqual(cache.instance_ids('bee', labels), (2, 3, MAX_LOCATED_ID + 5))
+        for instance_id in (1, 2, 3, MAX_LOCATED_ID + 5):
+            self.assertEqual(cache.geometry('bee', labels, instance_id).bbox,
+                             reference_geometry(labels == instance_id).bbox)
+
+    def test_measure_mask_with_a_known_box_equals_measuring_from_nothing(self):
+        mask = np.zeros(REGION_SHAPE, np.uint8)
+        mask[20:50, 30:90] = 255
+        mask[25:30, 40:60] = 0
+        whole = measure_mask(mask)
+        self.assertEqual(measure_mask(mask, bbox=whole.bbox), whole)
+        self.assertEqual(measure_mask(np.zeros(REGION_SHAPE, np.uint8), bbox=(0, 0, 0, 0)), MaskGeometry())
 
 
 class CanvasGeometryTests(unittest.TestCase):
