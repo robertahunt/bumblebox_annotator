@@ -24,8 +24,8 @@ Undo/redo (``undo()``/``redo()``) cover keypoint edits on the current frame.
 
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QBrush, QColor, QIcon, QPainter, QPen, QPixmap
-from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QMenu
+from PyQt6.QtGui import QAction, QBrush, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem, QMenu
 
 from core import keypoints as kp
 
@@ -185,17 +185,21 @@ class KeypointLayer(QObject):
     def _is_target_category(self, metadata):
         return bool(metadata) and metadata.get('category', 'bee') == self.config.category
 
+    def _shown_points(self, instance_id, metadata):
+        """One instance's keypoints if it is displayed and of the configured category, else {}."""
+        if not self._is_target_category(metadata):
+            return {}
+        if not self.canvas.is_annotation_instance_visible(instance_id, self.config.category):
+            return {}
+        return kp.get_keypoints(metadata, self.names)
+
     def _visible_instances(self):
         """{instance id: keypoints} for displayed instances of the configured category."""
         out = {}
         if not self.enabled:
             return out
         for instance_id, metadata in self.canvas.annotation_metadata.items():
-            if not self._is_target_category(metadata):
-                continue
-            if not self.canvas.is_annotation_instance_visible(instance_id, self.config.category):
-                continue
-            points = kp.get_keypoints(metadata, self.names)
+            points = self._shown_points(instance_id, metadata)
             if points:
                 out[instance_id] = points
         return out
@@ -494,7 +498,9 @@ class KeypointLayer(QObject):
                 old = points.get(self._drag['name'], [x, y, kp.VISIBLE])
                 kp.set_keypoints(metadata, kp.with_point(points, self._drag['name'], x, y, old[2]))
                 self._drag['moved'] = True
-                self.redraw()
+                # Nothing but this bee's keypoints changes during a drag: the others are not even
+                # looked at (reading every bee's keypoints took 0.6 ms a move on a full frame).
+                self._draw_items(only=self._drag['id'])
             return True
         hover = self.hit(scene_pos)
         if hover != self._hover:
@@ -675,13 +681,16 @@ class KeypointLayer(QObject):
                     except RuntimeError:
                         pass  # deleted with the scene; _draw_items makes it again
 
-    def _draw_items(self):
+    def _draw_items(self, only=None):
         """Bring the scene's keypoint items in line with the keypoints.
 
         Only instances whose points, colour or being-the-current-bee changed get new items. Making
         all of them again took about 9 ms on a frame of 30 labelled bees (1,400 items), on every
         mouse move of a drag and on every click that redraws the masks. While keypoints are
         switched off the items are hidden, not removed, so switching them back on is as cheap.
+
+        only names the one instance that can have changed (the bee whose keypoint is being
+        dragged); the rest are then left as they are without being read.
         """
         if not self.enabled:
             self.clear_items()
@@ -691,8 +700,14 @@ class KeypointLayer(QObject):
             self.items = []  # nothing is on show
             return
         self._set_items_hidden(False)
-        instances = self._visible_instances()
-        for instance_id in [i for i in self._drawn if i not in instances]:
+        if only is None:
+            instances = self._visible_instances()
+            gone = [i for i in self._drawn if i not in instances]
+        else:
+            points = self._shown_points(only, self._metadata(only))
+            instances = {only: points} if points else {}
+            gone = [only] if not points and only in self._drawn else []
+        for instance_id in gone:
             self._remove(self._drawn.pop(instance_id)[1])
         for instance_id, points in instances.items():
             is_target = instance_id == self.target_id
@@ -718,13 +733,20 @@ class KeypointLayer(QObject):
         edge_pen = QPen(QColor(*rgb[:3]) if rgb else QColor(255, 255, 255))
         edge_pen.setCosmetic(True)
         edge_pen.setWidthF(2.5 if is_target else 1.6)
+        # All of a bee's lines are one item. One item per line made 690 of a full frame's 1,410
+        # keypoint items, each of which the scene, the view and the cursor overview handle alone.
+        lines = QPainterPath()
         for a, b in self.config.edges:
             if a in points and b in points:
-                line = QGraphicsLineItem(points[a][0], points[a][1], points[b][0], points[b][1])
-                line.setPen(edge_pen)
-                line.setZValue(Z_EDGE)
-                scene.addItem(line)
-                items.append(line)
+                lines.moveTo(points[a][0], points[a][1])
+                lines.lineTo(points[b][0], points[b][1])
+        if not lines.isEmpty():
+            edges = QGraphicsPathItem(lines)
+            edges.setPen(edge_pen)
+            edges.setZValue(Z_EDGE)
+            edges.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            scene.addItem(edges)
+            items.append(edges)
         for name, (x, y, v) in points.items():
             color = QColor(*keypoint_color(name, index.get(name, len(index))))
             item = QGraphicsEllipseItem(QRectF(-r, -r, 2 * r, 2 * r))
