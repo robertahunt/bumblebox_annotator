@@ -51,9 +51,15 @@ class FrameChangeTests(unittest.TestCase):
     def test_changing_frame_forces_no_garbage_collection(self):
         window = self.open()
         self.go(window, 0)
-        with patch.object(gc, 'collect', side_effect=AssertionError('a frame change forced a collection')):
-            for row in (1, 2, 0, 1):
-                self.go(window, row)
+        # The once-a-second collection is not a frame change's doing. Left running, its timer could
+        # fire in here and raise inside a Qt slot, which ends the whole test process.
+        window.garbage_collector.timer.stop()
+        try:
+            with patch.object(gc, 'collect', side_effect=AssertionError('a frame change forced a collection')):
+                for row in (1, 2, 0, 1):
+                    self.go(window, row)
+        finally:
+            window.garbage_collector.timer.start()
         self.assertEqual(self.hive_pixels(window), 8 * 15)  # the fixture's hive mask is on the canvas
 
     def test_a_video_s_shared_masks_are_read_once_and_again_only_after_they_change(self):
