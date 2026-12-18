@@ -1,9 +1,10 @@
 """A close-up and a zoomed-out view of the image around the cursor, in a corner of the canvas."""
 
 import math
+import time
 
-from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter, QPen, QTransform
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QTimer, Qt
+from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap, QTransform
 from PyQt6.QtWidgets import QGraphicsItem, QStyleOptionGraphicsItem, QWidget
 
 # Side of a square frame, in screen pixels. HALF_HEIGHT is as tall as half the
@@ -69,7 +70,7 @@ class CursorViews:
             if not frame.isVisible():
                 frame.show()
                 frame.raise_()
-            frame.update()
+            frame.content_changed()
 
     def half_height_side(self):
         """The frame side that lets two frames, one above the other, fill the canvas height."""
@@ -161,9 +162,13 @@ class CursorFrame(QWidget):
         """How far the cursor is kept from the frames, in screen pixels."""
         return MARGIN
 
+    def content_changed(self):
+        """What the frame shows has changed (the cursor moved, the canvas redrew): draw it again."""
+        self.update()
+
     def view_painted(self, region):
         if self.isVisible() and not self.geometry().contains(region.boundingRect()):
-            self.update()
+            self.content_changed()
 
     def source_rect(self):
         """The scene area shown in the frame."""
@@ -232,9 +237,36 @@ class CursorOverview(CursorFrame):
     more of the frame to show. A mark shows where the cursor is.
     """
 
+    # The picture is drawn again at most this often (seconds). Drawing it means going through
+    # every scene item in its area in Python: 2 to 6 ms on a frame of 30 keypoint-labelled bees.
+    # It used to be drawn on every mouse move and again after every canvas redraw, which was most
+    # of the work a mouse move caused, and up to twice per move while dragging a keypoint.
+    REDRAW_INTERVAL = 1 / 30
+
     def __init__(self, views):
         super().__init__(views, DEFAULT_OVERVIEW_SIZE)
         self.reach = DEFAULT_REACH
+        self._picture = None  # what was last drawn, shown again when asked to paint too soon
+        self._picture_stale = True
+        self._drawn_at = float('-inf')
+        self._redraw_due = False
+        self._redraw_timer = QTimer(self)
+        self._redraw_timer.setSingleShot(True)
+        self._redraw_timer.timeout.connect(self._redraw_now)
+
+    def content_changed(self):
+        """Draw the picture again now if the last one is old enough, else when it will be."""
+        self._picture_stale = True
+        wait = self.REDRAW_INTERVAL - (time.monotonic() - self._drawn_at)
+        if wait <= 0:
+            self._redraw_timer.stop()
+            self.update()
+        elif not self._redraw_timer.isActive():
+            self._redraw_timer.start(max(1, math.ceil(wait * 1000)))
+
+    def _redraw_now(self):
+        self._redraw_due = True  # the timer may fire a little early; the wait is over all the same
+        self.update()
 
     def set_reach(self, reach):
         self.reach = float(reach)
@@ -271,7 +303,24 @@ class CursorOverview(CursorFrame):
         return QTransform.fromTranslate(-source.x(), -source.y()) * QTransform.fromScale(scale, scale)
 
     def paintEvent(self, event):
-        painter = QPainter(self)
+        ratio = self.devicePixelRatioF()
+        size = self.size() * ratio
+        old_enough = time.monotonic() - self._drawn_at >= self.REDRAW_INTERVAL
+        if (self._picture is None or self._picture.size() != size
+                or (self._picture_stale and (old_enough or self._redraw_due))):
+            if self._picture is None or self._picture.size() != size:
+                self._picture = QPixmap(size)
+                self._picture.setDevicePixelRatio(ratio)
+            painter = QPainter(self._picture)
+            self._draw_picture(painter)
+            painter.end()
+            self._picture_stale = self._redraw_due = False
+            self._drawn_at = time.monotonic()
+        # Asked to paint sooner than that (the canvas under the frame redrew, say), the frame
+        # shows the picture it has; the timer started by content_changed brings the new one.
+        QPainter(self).drawPixmap(0, 0, self._picture)
+
+    def _draw_picture(self, painter):
         painter.fillRect(self.rect(), self.canvas.backgroundBrush())
         source = self.source_rect()
         if not source.isEmpty():
@@ -308,9 +357,14 @@ def draw_scaling_items(painter, scene, source, to_device):
         painter.restore()
 
 
+_IGNORES_TRANSFORMATIONS = QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations.value
+
+
 def _keeps_screen_size(item):
     while item is not None:
-        if item.flags() & QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations:
+        # Plain integers: combining the flags as Python enums made this the slowest line of the
+        # loop over a frame's 1,400 keypoint items.
+        if item.flags().value & _IGNORES_TRANSFORMATIONS:
             return True
         item = item.parentItem()
     return False

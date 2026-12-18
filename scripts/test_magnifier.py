@@ -206,6 +206,13 @@ class MagnifierTests(CanvasCase):
 class ZoomedOutViewTests(CanvasCase):
     """The second frame: the surroundings of the cursor, smaller than the main view shows them."""
 
+    def setUp(self):
+        # These tests look at the picture right after changing the scene. How long the frame
+        # waits before drawing a new one is tested on its own below.
+        waiting = patch.object(magnifier.CursorOverview, 'REDRAW_INTERVAL', 0)
+        waiting.start()
+        self.addCleanup(waiting.stop)
+
     def zoom_in_until(self, canvas, scale):
         for _ in range(80):
             if canvas.transform().m11() >= scale:
@@ -310,6 +317,58 @@ class ZoomedOutViewTests(CanvasCase):
         marker.setVisible(False)
         self.app.processEvents()
         self.assertEqual(self.pixels(canvas.magnifier, GREEN), [])
+
+    def test_the_picture_is_drawn_again_at_most_once_per_interval(self):
+        canvas = self.make_canvas()
+        frame = canvas.overview
+        self.hover(canvas, 250, 180)
+        drawn = []
+        real = frame._draw_picture
+        with patch.object(frame, '_draw_picture', side_effect=lambda painter: (drawn.append(1), real(painter))), \
+                patch.object(magnifier.CursorOverview, 'REDRAW_INTERVAL', 60):
+            frame._drawn_at = magnifier.time.monotonic()  # a picture was just drawn
+            before = frame.grab().toImage()
+            self.add_square(canvas, 30, 30, 30, fixed_size=False)
+            for step in range(40):  # a burst of mouse moves and canvas redraws
+                self.move_to(canvas, canvas.mapFromScene(QPointF(240 + step % 5, 170)))
+                canvas.viewport().repaint()
+            self.assertEqual(drawn, [])
+            self.assertEqual(frame.grab().toImage(), before)  # still the picture it had, not a blank
+            self.assertTrue(frame._redraw_timer.isActive())   # and the new one is on its way
+            self.assertLessEqual(frame._redraw_timer.interval(), 60000)
+            frame._redraw_timer.stop()
+            frame._redraw_now()  # the wait is over
+            self.app.processEvents()
+            self.assertEqual(drawn, [1])
+            self.assertEqual(len(self.pixels(frame, GREEN)) > 300, True)
+            self.assertEqual(drawn, [1])  # looking at it again draws nothing
+        # Once a picture is old enough, the next change is drawn at once.
+        drawn.clear()
+        with patch.object(frame, '_draw_picture', side_effect=lambda painter: (drawn.append(1), real(painter))), \
+                patch.object(magnifier.CursorOverview, 'REDRAW_INTERVAL', 0.02):
+            QTest.qWait(40)
+            self.move_to(canvas, canvas.mapFromScene(QPointF(200, 150)))  # two moves, one drawing
+            self.assertEqual(drawn, [1])
+            started = magnifier.time.monotonic()
+            while magnifier.time.monotonic() - started < 0.25:  # a quarter second of constant moves
+                self.move_to(canvas, canvas.mapFromScene(QPointF(200 + len(drawn) % 7, 150)))
+                QTest.qWait(2)
+            self.assertGreaterEqual(len(drawn), 4)   # it keeps up with the cursor
+            self.assertLessEqual(len(drawn), 15)     # at 50 a second at most
+
+    def test_a_resized_frame_is_drawn_again_whatever_the_wait(self):
+        canvas = self.make_canvas()
+        frame = canvas.overview
+        self.hover(canvas, 250, 180)
+        with patch.object(magnifier.CursorOverview, 'REDRAW_INTERVAL', 60):
+            frame._drawn_at = magnifier.time.monotonic()
+            frame.set_frame_size(150)
+            self.app.processEvents()
+            image = frame.grab().toImage()
+            self.assertEqual((image.width(), image.height()), (150, 150))
+            self.assertEqual(frame._picture.width(), int(150 * frame.devicePixelRatioF()))
+            red = [(x, y) for y in range(150) for x in range(150) if image.pixelColor(x, y).getRgb()[:3] == RED]
+            self.assertAlmostEqual(len(red), (16 * 0.5) ** 2, delta=25)  # the 300 px image in 150
 
     def test_outlines_the_main_view_and_marks_the_cursor(self):
         canvas = self.make_canvas()
