@@ -89,6 +89,15 @@ does not need its own copy of kinit if the base installation provides it.
 The terminal keeps the outcome and any Kerberos error visible. Press Enter there
 after reading it to close the terminal and retry the connection or assignment
 check. A successful kinit exit does not by itself count as successful drive access.
+
+After a successful sign-in the app waits for the drive before that retry, for up
+to 75 seconds. A Linux automounter that has just failed to connect a share
+answers "not there" for the next minute without asking the server again, so a
+retry made straight away would fail however good the sign-in was. While it waits
+the button reads **Signed In. Connecting to the Drive...**; the wait ends as soon
+as the folder appears. It applies only to a folder the automounter has yet to
+connect: a folder missing from an ordinary disk or from an already connected
+share is rechecked at once, as is a failed sign-in. Closing the dialog ends the wait.
 For the lab's automounted research drive, valid tickets should make access possible;
 other machines may still need administrator-configured mounting or permissions.
 The sign-in offer appears automatically after startup's connection check fails.

@@ -186,6 +186,7 @@ class StorageSettingsTests(unittest.TestCase):
     def test_settings_require_estimate_and_invalidate_changed_options(self):
         window = self.linked_window()
         dialog = ProjectSyncDialog(self.source, window)
+        self.assertEqual(dialog.login.drive_folder(), dialog.folder.text().strip())
         self.assertFalse(dialog.sync_button.isEnabled())
         dialog.sync_now()
         self.assertFalse(dialog.sync_requested)

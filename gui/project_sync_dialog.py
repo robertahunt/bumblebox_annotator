@@ -416,8 +416,9 @@ class ProjectSyncDialog(QDialog):
         self.test.clicked.connect(lambda: self.test_connection(report=True))
         layout.addWidget(self.test)
         from gui.drive_login import DriveLoginButton
-        self.login = DriveLoginButton(self)
+        self.login = DriveLoginButton(self, lambda: self.folder.text().strip())
         self.login.completed.connect(lambda: self.test_connection(report=True))
+        self.finished.connect(self.login.stop_waiting)
         layout.addWidget(self.login)
         self.status = QLabel('Not tested')
         self.status.setTextFormat(Qt.TextFormat.PlainText)

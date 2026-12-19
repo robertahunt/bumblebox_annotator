@@ -132,7 +132,8 @@ class StartupConnectionDialog(QDialog):
         layout.addWidget(self.details)
         self.details.hide()
         row = QHBoxLayout()
-        self.login = DriveLoginButton(self)
+        self.login = DriveLoginButton(self, lambda: self.configuration.get('root', ''))
+        self.login.waiting.connect(self.show_waiting)
         self.login.completed.connect(self.check)
         row.addWidget(self.login)
         self.retry = QToolButton()
@@ -190,6 +191,17 @@ class StartupConnectionDialog(QDialog):
         self.retry.setEnabled(True)
         self.login.setFocus()
 
+    def show_waiting(self):
+        if self.closed:
+            return
+        self.heading.setText('Signed in. Connecting to the research drive...')
+        self.note.setText('After a failed attempt, this computer waits up to a minute before it tries '
+                          'the drive again. You can continue with downloaded work in the meantime.')
+        self.progress.show()
+        self.retry.setEnabled(False)
+        self.details_button.hide()
+        self.details.hide()
+
     def close_check(self, *_):
         if self.probe is not None:
             self.probe.cancel()
@@ -198,6 +210,7 @@ class StartupConnectionDialog(QDialog):
     def finish_dialog(self, *_):
         self.closed = True
         self.close_check()
+        self.login.stop_waiting()
 
 
 def check_session_connection(name='', parent=None):

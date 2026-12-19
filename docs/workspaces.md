@@ -22,7 +22,10 @@ open Home or the last local project**. An available drive needs no extra click.
 If it is unavailable, a separate screen offers **Sign In to Drive...**, retry,
 and **Continue Locally**. Sign-in uses the existing Kerberos terminal, not the
 contributor name or an in-app password form. Successful sign-in is followed by
-another access check; it is not assumed to prove drive availability.
+another access check; it is not assumed to prove drive availability. That check
+waits for the drive to connect, which can take up to a minute after a failed
+attempt (see Kerberos Drive Login in `shared_profiles.md`); Continue Locally
+stays available meanwhile.
 
 The read-only startup check verifies the saved lab root's identity and directory
 access. It does not upload, download, merge, or verify every project's permissions.

@@ -191,6 +191,60 @@ class LabStartupTests(unittest.TestCase):
             QTest.qWait(20)
             self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
 
+    def test_waiting_for_the_drive_after_sign_in_is_shown_then_rechecked(self):
+        first = FakeCheck({'connected': False, 'error': 'No such file or directory'})
+        second = FakeCheck({'connected': True})
+        with patch('gui.lab_startup.LabAccessCheck', side_effect=[first, second]):
+            dialog = StartupConnectionDialog(self.configuration)
+            self.assertEqual(dialog.login.drive_folder(), self.configuration['root'])
+            dialog.show()
+            QTest.qWait(20)
+            self.assertIn('unavailable', dialog.heading.text())
+            self.assertTrue(dialog.details_button.isVisible())
+            dialog.login.waiting.emit()
+            self.assertIn('Signed in', dialog.heading.text())
+            self.assertIn('up to a minute', dialog.note.text())
+            self.assertTrue(dialog.progress.isVisible())
+            self.assertFalse(dialog.details_button.isVisible())
+            self.assertFalse(dialog.retry.isEnabled())
+            self.assertTrue(dialog.local.isEnabled())
+            self.assertFalse(second.started)
+            dialog.login.completed.emit()
+            QTest.qWait(20)
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+
+    def test_continue_locally_while_waiting_for_the_drive_stops_the_wait(self):
+        class Helper:
+            returncode = None
+            killed = False
+            def poll(self):
+                return self.returncode
+            def kill(self):
+                self.killed = True
+        terminal, helper = Helper(), Helper()
+        first = FakeCheck({'connected': False, 'error': 'No such file or directory'})
+        with patch('gui.lab_startup.LabAccessCheck', side_effect=[first]) as check, \
+                patch('gui.drive_login.QInputDialog.getText', return_value=('august', True)), \
+                patch('gui.drive_login.start_login', return_value=terminal), \
+                patch('gui.drive_login.start_drive_wait', return_value=helper) as wait:
+            dialog = StartupConnectionDialog(self.configuration)
+            dialog.show()
+            QTest.qWait(20)
+            dialog.login.click()
+            dialog.login.timer.stop()
+            terminal.returncode = 0
+            dialog.login.poll()
+            wait.assert_called_once_with(self.configuration['root'])
+            dialog.login.poll()
+            self.assertIn('Signed in', dialog.heading.text())
+            dialog.local.click()
+            self.assertTrue(helper.killed)
+            self.assertIsNone(dialog.login.process)
+            dialog.login.poll()
+            self.app.processEvents()
+            self.assertEqual(check.call_count, 1)
+            self.assertIn('Signed in', dialog.heading.text())
+
     def test_no_lab_configuration_never_prompts_or_starts_process(self):
         with patch('gui.lab_startup.StartupConnectionDialog') as dialog:
             self.assertTrue(check_session_connection())

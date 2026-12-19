@@ -69,7 +69,7 @@ class AssignmentInbox(QWidget):
             row.insertWidget(row.count() - 1, button)
             button.hide()
         from gui.drive_login import DriveLoginButton
-        self.login = DriveLoginButton(self)
+        self.login = DriveLoginButton(self, self.lab_folder)
         self.login.completed.connect(self.retry_connection)
         layout.addWidget(self.login)
         self.login.hide()
@@ -208,6 +208,10 @@ class AssignmentInbox(QWidget):
         self.worker = worker
         worker.finished.connect(lambda: self.finished(worker, context, actor))
         worker.start()
+
+    def lab_folder(self):
+        from gui.lab_startup import saved_lab_connection
+        return saved_lab_connection().get('root', '')
 
     def retry_connection(self):
         from gui.lab_startup import check_session_connection, working_locally

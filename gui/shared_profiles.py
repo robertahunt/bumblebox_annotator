@@ -143,8 +143,9 @@ class SharedProfileSettingsDialog(QDialog):
         test.clicked.connect(lambda: self.test_connection(report=True))
         layout.addWidget(test)
         from gui.drive_login import DriveLoginButton
-        self.login = DriveLoginButton(self)
+        self.login = DriveLoginButton(self, lambda: self.folder.text().strip())
         self.login.completed.connect(lambda: self.test_connection(report=True))
+        self.finished.connect(self.login.stop_waiting)
         layout.addWidget(self.login)
         title = QLabel('Existing profiles to share')
         layout.addWidget(title)

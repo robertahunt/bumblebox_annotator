@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -219,6 +220,19 @@ class LabConnectionGuiTests(unittest.TestCase):
         self.assertFalse((self.base / 'not-mounted').exists())
         dialog.reject()
 
+    def test_sign_in_waits_for_the_typed_folder_and_closing_stops_the_wait(self):
+        dialog = LabConnectionDialog()
+        dialog.folder.setText('  ' + str(self.root) + ' ')
+        self.assertEqual(dialog.login.drive_folder(), str(self.root))
+        helper = Mock(returncode=None, **{'poll.return_value': None})
+        dialog.login.process, dialog.login.wait_started = helper, time.monotonic()
+        with patch.object(dialog, 'test_connection') as test:
+            dialog.reject()
+            dialog.login.poll()
+        helper.kill.assert_called_once()
+        test.assert_not_called()
+        self.assertIsNone(dialog.login.process)
+
     def test_different_existing_root_needs_confirmation(self):
         previous = self.base / 'previous'
         previous.mkdir()
@@ -432,6 +446,7 @@ class ProjectPeopleGuiTests(unittest.TestCase):
         add_project_member(self.source, self.configuration, self.coordinator, kevin, data['revision'])
         self.window.set_contributor(kevin)
         inbox = self.settle()
+        self.assertEqual(inbox.login.drive_folder(), self.configuration['root'])
         self.assertEqual(inbox.projects.count(), 1)
         self.assertFalse(inbox.open.isEnabled())
         if inbox.notice:
